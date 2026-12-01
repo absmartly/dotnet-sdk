@@ -1,0 +1,286 @@
+using System.Net;
+using ABSmartly.Models;
+using ABSmartly.Services;
+using ABSmartly.Time;
+
+namespace ABSmartly.Sdk.Tests;
+
+// 1.6.1: the default publisher over the real ABSmartlyService raises a publish failure a retry can
+// fix (HTTP 408, 429 or 5xx, or a transport error after sending), so the context keeps the events
+// queued and the next publish or close sends them again, as the JavaScript and Java SDKs. A failure
+// a retry cannot fix (another 4xx, an event that could not be serialized) is logged and dropped, as
+// in 1.6.0.
+[TestFixture]
+public class DefaultPublisherRetryTests
+{
+    private ContextData _data = null!;
+    private Mock<IABsmartlyHttpClient> _httpClient = null!;
+    private Mock<IContextEventSerializer> _serializer = null!;
+    private Queue<Func<Task<HttpResponseMessage>>> _responses = null!;
+    private List<(EventType Type, object Data)> _events = null!;
+    private List<PublishEvent> _sent = null!;
+
+    [SetUp]
+    public void SetUp()
+    {
+        using var stream =
+            GetType().Assembly.GetManifestResourceStream("ABSmartly.Sdk.Tests.Resources.context.json")!;
+        _data = new DefaultContextDataDeserializer().Deserialize(stream);
+
+        _responses = new Queue<Func<Task<HttpResponseMessage>>>();
+        _sent = new List<PublishEvent>();
+        _events = new List<(EventType, object)>();
+        _serializer = new Mock<IContextEventSerializer>();
+        _serializer.Setup(x => x.Serialize(It.IsAny<PublishEvent>())).Returns<PublishEvent>(e =>
+        {
+            _sent.Add(e);
+            return new byte[] { (byte)'{', (byte)'}' };
+        });
+        _httpClient = new Mock<IABsmartlyHttpClient>();
+        _httpClient.Setup(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()))
+            .Returns(() => _responses.Count > 0 ? _responses.Dequeue()() : Status(200));
+    }
+
+    private static Task<HttpResponseMessage> Status(int status) =>
+        Task.FromResult(new HttpResponseMessage((HttpStatusCode)status) { Content = new ByteArrayContent(Array.Empty<byte>()) });
+
+    private Context CreateContext()
+    {
+        var factory = Mock.Of<IABsmartlyHttpClientFactory>(x => x.CreateClient() == _httpClient.Object);
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            factory, Mock.Of<IContextDataDeserializer>(), _serializer.Object);
+        var logger = new Mock<IContextEventLogger>();
+        logger.Setup(x => x.HandleEvent(It.IsAny<IContext>(), It.IsAny<EventType>(), It.IsAny<object>()))
+            .Callback<IContext, EventType, object>((_, t, e) => _events.Add((t, e)));
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
+        config.SetUnit("session_id", "e791e240fcd3df7d238cfc285f475e8152fcc0ec");
+        return Context.CreateWithData(config, _data, Clock.Fixed(1_620_000_000_000L), Mock.Of<IContextDataProvider>(),
+            new DefaultContextPublisher(service), logger.Object, new DefaultVariableParser(),
+            new AudienceMatcher(new DefaultAudienceDeserializer()), null);
+    }
+
+    private EventType[] PublishOutcomes() =>
+        _events.Select(e => e.Type).Where(t => t is EventType.Publish or EventType.Error).ToArray();
+
+    [TestCase(500)]
+    [TestCase(502)]
+    [TestCase(503)]
+    [TestCase(599)]
+    [TestCase(408)]
+    [TestCase(429)]
+    public void ARetryableStatusKeepsTheEventsQueuedForTheNextPublish(int status)
+    {
+        _responses.Enqueue(() => Status(status));
+        var context = CreateContext();
+        context.GetTreatment("exp_test_ab");
+        context.Track("purchase", null!);
+
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>()
+            .WithMessage("Publish failed: the collector did not accept the events.");
+        context.PendingCount.Should().Be(2);
+        PublishOutcomes().Should().Equal(EventType.Error);
+        _events.Single(e => e.Type == EventType.Error).Data
+            .Should().Be("Publish failed: the collector did not accept the events.");
+
+        context.Publish();
+        context.PendingCount.Should().Be(0);
+        PublishOutcomes().Should().Equal(EventType.Error, EventType.Publish);
+        _sent.Should().HaveCount(2);
+        _sent[1].Exposures!.Select(x => x.Name).Should().Equal("exp_test_ab");
+        _sent[1].Goals!.Select(g => g.Name).Should().Equal("purchase");
+        _sent[1].Exposures.Should().Equal(_sent[0].Exposures, "the same exposure is sent again, once");
+        _sent[1].Goals.Should().Equal(_sent[0].Goals);
+        _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Exactly(2));
+    }
+
+    [TestCase(400)]
+    [TestCase(401)]
+    [TestCase(403)]
+    [TestCase(404)]
+    [TestCase(407)]
+    [TestCase(409)]
+    [TestCase(413)]
+    [TestCase(422)]
+    [TestCase(499)]
+    public void ANonRetryableStatusIsLoggedAndDropped(int status)
+    {
+        _responses.Enqueue(() => Status(status));
+        var context = CreateContext();
+        context.GetTreatment("exp_test_ab");
+        context.Track("purchase", null!);
+
+        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
+        context.PendingCount.Should().Be(0);
+        PublishOutcomes().Should().Equal(EventType.Publish);
+
+        context.Publish();
+        _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Once);
+    }
+
+    [Test]
+    public void ATransportErrorKeepsTheEventsQueued()
+    {
+        _responses.Enqueue(() => throw new HttpRequestException("connection refused"));
+        var context = CreateContext();
+        context.Track("purchase", null!);
+
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
+        PublishOutcomes().Should().Equal(EventType.Error);
+
+        context.Publish();
+        context.PendingCount.Should().Be(0);
+        _sent.Select(e => e.Goals!.Single().Name).Should().Equal("purchase", "purchase");
+    }
+
+    [Test]
+    public void ATimeoutKeepsTheEventsQueued()
+    {
+        _responses.Enqueue(() => throw new TaskCanceledException("timed out"));
+        var context = CreateContext();
+        context.Track("purchase", null!);
+
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
+    }
+
+    [Test]
+    public void ASerializerFailureIsLoggedAndDropped()
+    {
+        _serializer.Setup(x => x.Serialize(It.IsAny<PublishEvent>())).Throws(new InvalidOperationException("cycle"));
+        var context = CreateContext();
+        context.Track("purchase", null!);
+
+        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
+        context.PendingCount.Should().Be(0);
+        PublishOutcomes().Should().Equal(EventType.Publish);
+        _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Never);
+    }
+
+    [Test]
+    public void ASerializerReturningNullIsLoggedAndDropped()
+    {
+        _serializer.Setup(x => x.Serialize(It.IsAny<PublishEvent>())).Returns((byte[])null!);
+        var context = CreateContext();
+        context.Track("purchase", null!);
+
+        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
+        context.PendingCount.Should().Be(0);
+        _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Never);
+    }
+
+    // Events queued after a failed publish go out with the restored ones, after them.
+    [Test]
+    public void LaterEventsArePublishedAfterTheRestoredOnes()
+    {
+        _responses.Enqueue(() => Status(503));
+        var context = CreateContext();
+        context.Track("first", null!);
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+
+        context.Track("second", null!);
+        context.PendingCount.Should().Be(2);
+        context.Publish();
+
+        context.PendingCount.Should().Be(0);
+        _sent[1].Goals!.Select(g => g.Name).Should().Equal("first", "second");
+    }
+
+    // The close keeps a failed batch too: the context stays open and a later close delivers it.
+    [Test]
+    public async Task AFailedCloseIsRetriedByTheNextClose()
+    {
+        _responses.Enqueue(() => Status(503));
+        var context = CreateContext();
+        context.Track("purchase", null!);
+
+        await FluentActions.Awaiting(() => context.FinalizeAsync()).Should().ThrowAsync<InvalidOperationException>();
+        context.IsFinalized.Should().BeFalse();
+        context.PendingCount.Should().Be(1);
+
+        await context.FinalizeAsync();
+        context.IsFinalized.Should().BeTrue();
+        context.PendingCount.Should().Be(0);
+        _sent.Should().HaveCount(2);
+        PublishOutcomes().Should().Equal(EventType.Error, EventType.Publish);
+    }
+
+    // A non-retryable failure on close seals the context, as in 1.6.0.
+    [Test]
+    public async Task ANonRetryableFailureOnCloseStillCloses()
+    {
+        _responses.Enqueue(() => Status(400));
+        var context = CreateContext();
+        context.Track("purchase", null!);
+
+        await context.FinalizeAsync();
+        context.IsFinalized.Should().BeTrue();
+        context.PendingCount.Should().Be(0);
+    }
+
+    // The publish timer's flush keeps a failed batch: the next explicit publish sends it.
+    [Test]
+    [Timeout(20000)]
+    public async Task ATimerFlushThatFailsKeepsTheEventsQueued()
+    {
+        var failed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _responses.Enqueue(() =>
+        {
+            failed.TrySetResult(true);
+            return Status(500);
+        });
+        var factory = Mock.Of<IABsmartlyHttpClientFactory>(x => x.CreateClient() == _httpClient.Object);
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            factory, Mock.Of<IContextDataDeserializer>(), _serializer.Object);
+        var logger = new Mock<IContextEventLogger>();
+        // Set by the timer flush's outcome: Error when it raised the failure, Publish when it did not.
+        var settled = new TaskCompletionSource<EventType>(TaskCreationOptions.RunContinuationsAsynchronously);
+        logger.Setup(x => x.HandleEvent(It.IsAny<IContext>(), It.IsAny<EventType>(), It.IsAny<object>()))
+            .Callback<IContext, EventType, object>((_, t, _) =>
+            {
+                if (t is EventType.Error or EventType.Publish) settled.TrySetResult(t);
+            });
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMilliseconds(10) };
+        config.SetUnit("session_id", "e791e240fcd3df7d238cfc285f475e8152fcc0ec");
+        var context = Context.CreateWithData(config, _data, Clock.Fixed(1_620_000_000_000L),
+            Mock.Of<IContextDataProvider>(), new DefaultContextPublisher(service), logger.Object,
+            new DefaultVariableParser(), new AudienceMatcher(new DefaultAudienceDeserializer()), null);
+
+        context.Track("purchase", null!);
+        (await settled.Task).Should().Be(EventType.Error);
+        failed.Task.IsCompleted.Should().BeTrue();
+        context.PendingCount.Should().Be(1);
+
+        await context.PublishAsync();
+        context.PendingCount.Should().Be(0);
+        _sent.Select(e => e.Goals!.Single().Name).Should().Equal("purchase", "purchase");
+    }
+
+    // A failed timer flush does not re-arm the timer: during an outage the context does not send a
+    // PUT every PublishDelay; the next event or explicit publish carries the events.
+    [Test]
+    [Timeout(20000)]
+    public async Task AFailedTimerFlushDoesNotReArmTheTimer()
+    {
+        _responses.Enqueue(() => Status(503));
+        var factory = Mock.Of<IABsmartlyHttpClientFactory>(x => x.CreateClient() == _httpClient.Object);
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            factory, Mock.Of<IContextDataDeserializer>(), _serializer.Object);
+        var logger = new Mock<IContextEventLogger>();
+        var errorLogged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        logger.Setup(x => x.HandleEvent(It.IsAny<IContext>(), EventType.Error, It.IsAny<object>()))
+            .Callback(() => errorLogged.TrySetResult(true));
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMilliseconds(10) };
+        config.SetUnit("session_id", "e791e240fcd3df7d238cfc285f475e8152fcc0ec");
+        var context = Context.CreateWithData(config, _data, Clock.Fixed(1_620_000_000_000L),
+            Mock.Of<IContextDataProvider>(), new DefaultContextPublisher(service), logger.Object,
+            new DefaultVariableParser(), new AudienceMatcher(new DefaultAudienceDeserializer()), null);
+
+        context.Track("purchase", null!);
+        await errorLogged.Task;
+        await Task.Delay(300);
+
+        _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Once);
+        context.PendingCount.Should().Be(1);
+    }
+}

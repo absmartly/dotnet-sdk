@@ -1,11 +1,26 @@
-﻿using ABSmartly.JsonExpressions.Operators;
+﻿using ABSmartly.JsonExpressions;
+using ABSmartly.JsonExpressions.Operators;
 
 namespace ABSmartly.Sdk.Tests.JsonExpressionsTests.Operators;
 
-[TestFixture]
+// Every case runs through "in" and through "contains", its alias: the operator registered under the
+// name, so the alias must give the same results and evaluator calls.
+[TestFixture("in")]
+[TestFixture("contains")]
 public class InOperatorTests : OperatorTestBase
 {
-    private readonly InOperator _operator = new();
+    private readonly IOperator _operator;
+
+    public InOperatorTests(string name)
+    {
+        _operator = JsonExpr.Operator(name);
+    }
+
+    [Test]
+    public void IsTheInOperator()
+    {
+        _operator.Should().BeOfType<InOperator>().And.BeSameAs(JsonExpr.Operator("in"));
+    }
 
     [Test]
     public void TestStrings()

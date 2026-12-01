@@ -311,10 +311,9 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         calls.Should().Be(3);
     }
 
-    // A flush that is not split keeps 1.5.0's behaviour in a context with switchbacks too: even a
-    // failure a retry could fix is logged, not raised.
+    // A flush that is not split raises a failure a retry can fix too (1.6.1): the batch stays queued.
     [Test]
-    public void AnUnsplitFlushWithSwitchbacksDoesNotRaiseAFailure()
+    public void AnUnsplitFlushWithSwitchbacksRaisesARetryableFailure()
     {
         var client = new Mock<IABSmartlyServiceClient>();
         client.Setup(x => x.PublishAsync(It.IsAny<PublishEvent>())).Returns<PublishEvent>(e =>
@@ -329,22 +328,19 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         context.GetTreatment("exp_sb");
         context.Track("purchase", null!);
 
-        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
-        context.PendingCount.Should().Be(0);
-        client.Verify(x => x.PublishAsync(It.Is<PublishEvent>(e => !e.SplitRequest)), Times.Once);
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(2);
+        client.Verify(x => x.PublishAsync(It.Is<PublishEvent>(e => e.Units.Length == 1 && e.Exposures!.Length == 1 && e.Goals!.Length == 1)), Times.Once);
+        client.VerifyNoOtherCalls();
     }
 
-    // Without switchbacks, the default publisher keeps 1.5.0's behaviour: a false client result is
-    // logged by the client, not raised, so the events are not retried.
+    // Without switchbacks, a failure a retry cannot fix is logged by the client, not raised, so the
+    // events are dropped as in 1.6.0.
     [Test]
-    public void WithoutSwitchbacksAFalseClientResultIsNotRaised()
+    public void WithoutSwitchbacksANonRetryableFalseClientResultIsNotRaised()
     {
         var client = new Mock<IABSmartlyServiceClient>();
-        client.Setup(x => x.PublishAsync(It.IsAny<PublishEvent>())).Returns<PublishEvent>(e =>
-        {
-            e.RetryableFailure = true;
-            return Task.FromResult(false);
-        });
+        client.Setup(x => x.PublishAsync(It.IsAny<PublishEvent>())).Returns(Task.FromResult(false));
         Publisher = new DefaultContextPublisher(client.Object);
         var context = CreateContext(DataOf(AsUnit(NewSwitchback(2, Hour))));
         context.GetTreatment("exp_sb");

@@ -334,6 +334,30 @@ public class ABSmartlyServiceTests
         nullBytes.RetryableFailure.Should().BeFalse();
     }
 
+    // A PublishEvent sent again (a custom publisher retrying it) carries only the latest attempt's
+    // outcome: an earlier 503 does not make a later serializer failure or 400 retryable.
+    [Test]
+    public async Task EachPublishReportsItsOwnRetryableFailure()
+    {
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, _deserializer, _serializer);
+        var publishEvent = new PublishEvent();
+        var statuses = new Queue<HttpStatusCode>(new[] { HttpStatusCode.ServiceUnavailable, HttpStatusCode.BadRequest });
+        Mock.Get(_serializer).Setup(x => x.Serialize(publishEvent)).Returns(Array.Empty<byte>());
+        Mock.Get(_httpClient).Setup(x => x.PutAsync("https://localhost/v1/context", It.IsAny<HttpContent>()))
+            .Returns(() => GetResponse(statuses.Dequeue(), Array.Empty<byte>()));
+
+        (await service.PublishAsync(publishEvent)).Should().BeFalse();
+        publishEvent.RetryableFailure.Should().BeTrue();
+        (await service.PublishAsync(publishEvent)).Should().BeFalse();
+        publishEvent.RetryableFailure.Should().BeFalse("a 400 after a 503 is not retryable");
+
+        publishEvent.RetryableFailure = true;
+        Mock.Get(_serializer).Setup(x => x.Serialize(publishEvent)).Returns((byte[])null!);
+        (await service.PublishAsync(publishEvent)).Should().BeFalse();
+        publishEvent.RetryableFailure.Should().BeFalse("a serializer failure is not retryable");
+    }
+
     private void VerifyDefaultHeaders(Mock<IABsmartlyHttpClient> httpClientMock)
     {
         httpClientMock.Verify(x => x.AddHeader("X-API-Key", "test-api-key"));
