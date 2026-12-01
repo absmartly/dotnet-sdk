@@ -316,6 +316,8 @@ Attributes are re-read after every `SetAttribute()`: the next `GetTreatment()`, 
 
 Audience filters and assignment-rule conditions support semantic-version comparisons with `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte`, for example `{"semver_gte": [{"var": "app_version"}, {"value": "2.4.0"}]}`. A leading `v` and build metadata are ignored, missing parts count as `0` and a pre-release ranks below its release (`2.4.0-beta.1` < `2.4.0`).
 
+`contains` is an alias of `in` (since 1.6.1), with the haystack first and the needle second: `{"contains": [{"var": "tags"}, {"value": "beta"}]}` matches when the `tags` list holds `"beta"`, a string `tags` contains it, or a map `tags` has it as a key. Earlier SDK versions do not know `contains` and evaluate such a condition as not matching.
+
 ### Assignment Rules
 
 Experiments can define assignment rules in the Web Console. The SDK evaluates them in order, and the first rule whose conditions match the context attributes and whose environments include the configured `Environment` decides the variant:

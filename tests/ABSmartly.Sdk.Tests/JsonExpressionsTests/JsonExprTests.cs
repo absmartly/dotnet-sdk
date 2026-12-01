@@ -117,6 +117,52 @@ public class JsonExprTests
         yield return (notReturningAndSpanish, maria, false);
     }
 
+    // "contains" is an alias of "in" through the real evaluator: haystack first, then needle, for a
+    // list (evaluator compare, so 2 matches 2.0), a string (substring), a map (key) and nulls. The raw
+    // operator result (null for a null side or a scalar haystack) and the boolean result must match.
+    [TestCaseSource(nameof(InCases))]
+    public void ContainsEvaluatesExactlyAsIn(object haystack, object needle, bool? expected)
+    {
+        var variables = new Dictionary<string, object> { ["haystack"] = haystack!, ["needle"] = needle! };
+        foreach (var op in new[] { "in", "contains" })
+        {
+            var byVar = BinaryOp(op, VarFor("haystack"), VarFor("needle"));
+            new ExprEvaluator(Operators(), variables).Evaluate(byVar).Should().Be(expected, op);
+            JsonExpr.EvaluateBooleanExpr(byVar, variables).Should().Be(expected ?? false, op);
+            JsonExpr.EvaluateBooleanExpr(BinaryOp(op, ValueFor(haystack), ValueFor(needle)), variables)
+                .Should().Be(expected ?? false, op);
+        }
+    }
+
+    private static Dictionary<string, IOperator> Operators() =>
+        new[] { "in", "contains", "var", "value" }.ToDictionary(n => n, n => JsonExpr.Operator(n));
+
+    private static IEnumerable<TestCaseData> InCases()
+    {
+        yield return new TestCaseData(new List<object> { 1, 2, 3 }, 2, true);
+        yield return new TestCaseData(new List<object> { 1, 2, 3 }, 2.0, true);
+        yield return new TestCaseData(new List<object> { 1, 2, 3 }, "2", true);
+        yield return new TestCaseData(new List<object> { 1, 2, 3 }, 4, false);
+        yield return new TestCaseData(new List<object> { "a", "b" }, "b", true);
+        yield return new TestCaseData(new List<object> { "a", "b" }, "B", false);
+        yield return new TestCaseData(new List<object> { true }, true, true);
+        yield return new TestCaseData(new List<object>(), "a", false);
+        yield return new TestCaseData("abcdef", "cde", true);
+        yield return new TestCaseData("abcdef", "x", false);
+        yield return new TestCaseData("abcdef", "", true);
+        yield return new TestCaseData("a1b", 1, true);
+        yield return new TestCaseData(new Dictionary<string, object> { ["a"] = 1 }, "a", true);
+        yield return new TestCaseData(new Dictionary<string, object> { ["a"] = 1 }, "b", false);
+        yield return new TestCaseData(new Dictionary<string, object> { ["0"] = 1 }, 0, true);
+        yield return new TestCaseData(new Dictionary<string, object> { [" "] = 1 }, " ", false);
+        yield return new TestCaseData(null, "a", null);
+        yield return new TestCaseData(new List<object> { "a" }, null, null);
+        yield return new TestCaseData("abc", null, null);
+        yield return new TestCaseData(null, null, null);
+        yield return new TestCaseData(5, 5, null);
+        yield return new TestCaseData(true, true, null);
+    }
+
     private static Dictionary<string, object> ValueFor(object p)
     {
         return new() { ["value"] = p };

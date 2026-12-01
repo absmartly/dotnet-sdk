@@ -5,6 +5,10 @@ namespace ABSmartly.JsonExpressions;
 
 public static class JsonExpr
 {
+    // "contains" is an alias of "in" (the same instance, so the same haystack-first, needle-second
+    // semantics), so apps can start sending "contains".
+    private static readonly InOperator In = new();
+
     private static readonly Dictionary<string, IOperator> Operators = new()
     {
         { "and", new AndCombinator() },
@@ -13,7 +17,8 @@ public static class JsonExpr
         { "var", new VarOperator() },
         { "null", new NullOperator() },
         { "not", new NotOperator() },
-        { "in", new InOperator() },
+        { "in", In },
+        { "contains", In },
         { "match", new MatchOperator() },
         { "eq", new EqualsOperator() },
         { "gt", new GreaterThanOperator() },
@@ -26,6 +31,9 @@ public static class JsonExpr
         { "semver_lt", new SemverLessThanOperator() },
         { "semver_lte", new SemverLessThanOrEqualOperator() }
     };
+
+    // The registered operator for a name, or null; for tests.
+    internal static IOperator Operator(string name) => Operators.TryGetValue(name, out var op) ? op : null;
 
     public static bool? EvaluateBooleanExpr(object expression, Dictionary<string, object> variables)
     {

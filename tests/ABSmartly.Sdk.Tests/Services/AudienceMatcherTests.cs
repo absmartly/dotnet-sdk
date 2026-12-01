@@ -42,4 +42,16 @@ public class AudienceMatcherTests
             @"{""filter"": [{""not"": {""var"": ""returning""}}]}",
             T.MapOf("returning", false)).Should().Be(true);
     }
+
+    // An audience sent with "contains" (an alias of "in", haystack first) matches as with "in".
+    [TestCase("in")]
+    [TestCase("contains")]
+    public void ContainsAudienceMatchesAsIn(string op)
+    {
+        var audience = @"{""filter"": [{""" + op + @""": [{""var"": ""tags""}, {""value"": ""beta""}]}]}";
+        _matcher.Evaluate(audience, T.MapOf("tags", T.ListOf("alpha", "beta"))).Should().Be(true);
+        _matcher.Evaluate(audience, T.MapOf("tags", T.ListOf("alpha"))).Should().Be(false);
+        _matcher.Evaluate(audience, T.MapOf("tags", "a-beta-tag")).Should().Be(true);
+        _matcher.Evaluate(audience, T.MapOf("other", 1)).Should().Be(false);
+    }
 }
