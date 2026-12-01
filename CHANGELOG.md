@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.1
+
+Unreleased. A patch release: there are no source or binary API breaks against 1.6.0, enforced at build time by package validation against the published 1.6.0 package.
+
+### Fixed
+- The default publisher (`DefaultContextPublisher`, and `DefaultContextEventHandler`, which the SDK uses unless you supply your own `IContextPublisher`) no longer drops events whose publish failed in a way a retry can fix: a transport failure or timeout after the request was sent, or HTTP 408, 429 or 5xx. It now raises the failure (`InvalidOperationException`, "Publish failed: the collector did not accept the events."), so the context keeps the events queued (`PendingCount`) and the next `Publish()`, `Close()` or `Dispose()` sends them again, as the JavaScript and Java SDKs. In 1.6.0 (and since 1.3.0) such a failure was only logged and the events were lost, except for a request of a switchback split flush. A failure a retry cannot fix (another 4xx, or an event the serializer could not write) is still logged and dropped. **Who is affected:** every app using the default publisher whose Collector is briefly unreachable or answers 408, 429 or 5xx. Those events are now delivered on the next publish instead of being lost, and while the failure lasts `Publish()`/`PublishAsync()` throw, the event logger receives an `Error` event instead of `Publish`, and `Close()`/`Dispose()`/`FinalizeAsync()`/`DisposeAsync()` throw and leave the context open (not finalized) for a later retry, as they already did with a publisher that throws. Apps that call these without handling exceptions (for example `using` a context while the Collector is down) now see the exception; catch it, or retry the close later, to keep the events. A failed publish from the publish timer is logged and its events wait for the next event, `Publish()` or close.
+
 ## 1.6.0
 
 Released 2026-11-27. There are no source or binary API breaks against 1.5.0, enforced at build time by package validation against the published 1.5.0 package.

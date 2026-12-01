@@ -300,6 +300,39 @@ public class HermeticHttpServerTests
         puts.Skip(1).Select(b => (b["goals"] as JArray)?.Count).Should().Equal(new int?[] { 1, 1 }, "the rejected goal PUT is retried");
     }
 
+    // 1.6.1: an ordinary (unsplit) publish the Collector answers with 503 is raised and kept, so the
+    // next publish sends the same body again; a 400 is logged and dropped, as in 1.6.0.
+    [TestCase(503, true)]
+    [TestCase(400, false)]
+    public async Task AnUnsplitPublishIsRetriedOnlyAfterARetryableStatus(int status, bool retried)
+    {
+        _putStatuses.Enqueue(status);
+        var sdk = BuildSdk();
+        var config = new ContextConfig();
+        config.SetUnit("session_id", "retry-unit-1");
+        var context = await sdk.CreateContextAsync(config);
+        context.IsReady().Should().BeTrue();
+        context.Track("purchase", null!);
+
+        if (retried)
+        {
+            await FluentActions.Awaiting(() => context.PublishAsync()).Should().ThrowAsync<InvalidOperationException>();
+            context.PendingCount.Should().Be(1);
+        }
+        else
+        {
+            await context.PublishAsync();
+            context.PendingCount.Should().Be(0);
+        }
+
+        await context.PublishAsync();
+        context.PendingCount.Should().Be(0);
+        var puts = _requests.Where(r => r.Method == "PUT").Select(r => JObject.Parse(r.Body)).ToList();
+        puts.Should().HaveCount(retried ? 2 : 1);
+        if (retried)
+            puts[1]["goals"].Should().BeEquivalentTo(puts[0]["goals"], "the rejected goal is sent again");
+    }
+
     // A switchback clustered on environment, in a context created after the configuration changed
     // from dev to staging: its environment-scoped rule sees the same staging its cluster and its PUT
     // see, so a staging-only rule wins (ruleOverride) instead of being skipped for the old dev.
