@@ -316,7 +316,7 @@ Attributes are re-read after every `SetAttribute()`: the next `GetTreatment()`, 
 
 Audience filters and assignment-rule conditions support semantic-version comparisons with `semver_eq`, `semver_gt`, `semver_gte`, `semver_lt` and `semver_lte`, for example `{"semver_gte": [{"var": "app_version"}, {"value": "2.4.0"}]}`. A leading `v` and build metadata are ignored, missing parts count as `0` and a pre-release ranks below its release (`2.4.0-beta.1` < `2.4.0`).
 
-`contains` is an alias of `in` (since 1.6.1), with the haystack first and the needle second: `{"contains": [{"var": "tags"}, {"value": "beta"}]}` matches when the `tags` list holds `"beta"`, a string `tags` contains it, or a map `tags` has it as a key. Earlier SDK versions do not know `contains` and evaluate such a condition as not matching.
+`contains` is an alias of `in` (since 1.6.1), with the haystack first and the needle second: `{"contains": [{"var": "tags"}, {"value": "beta"}]}` matches when the `tags` list holds `"beta"`, a string `tags` contains it, or a map `tags` has it as a key. Earlier SDK versions (and the JavaScript and Java SDKs) do not know `contains`: there a positive `contains` condition does not match, but a negated one (`{"not": {"contains": …}}`) matches every unit, so send `in` to apps that may run them.
 
 ### Assignment Rules
 
@@ -487,7 +487,7 @@ A `Publish` event means the `IContextPublisher` task completed. The default publ
 
 All ASP.NET Core examples read the SDK settings from the `ABSmartly` configuration section described in [Dependency Injection Setup](#recommended-dependency-injection-setup) (`Environment`, `Application`, `Endpoint` and `ApiKey` in `appsettings.json`), and register the SDK with `AddABsmartly()`, which also registers the `HttpClient` the SDK uses. The `session_id` examples use ASP.NET Core session state, which needs `AddDistributedMemoryCache()` (or another distributed cache), `AddSession()` and `UseSession()`.
 
-`CreateContextAsync()` returns an `IContext`. The object it returns is a `Context`, which is the type that implements `IAsyncDisposable`, so the examples cast to `Context` to use `await using`.
+`CreateContextAsync()` returns an `IContext`. The object it returns is a `Context`, which is the type that implements `IAsyncDisposable`, so the examples cast to `Context` to use `await using`. With the default publisher, disposing throws `InvalidOperationException` when the final publish fails in a way a retry can fix (the Collector is unreachable or answers 408, 429 or 5xx) and leaves the events queued on the still-open context (see [Publishing Pending Data](#publishing-pending-data)); catch it around the disposal (or call `FinalizeAsync()` in a `try`) if a request must not fail because of it.
 
 ### Using with ASP.NET Core Minimal APIs
 

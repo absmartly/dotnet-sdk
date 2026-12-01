@@ -146,6 +146,9 @@ public class ABSmartlyService : IABSmartlyServiceClient
 
     public async Task<bool> PublishAsync(PublishEvent publishEvent)
     {
+        // Each call reports its own outcome: an event a custom publisher sends again must not keep an
+        // earlier attempt's flag.
+        publishEvent.RetryableFailure = false;
         var sending = false;
         try
         {

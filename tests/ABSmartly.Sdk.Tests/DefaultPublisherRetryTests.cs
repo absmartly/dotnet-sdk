@@ -255,4 +255,32 @@ public class DefaultPublisherRetryTests
         context.PendingCount.Should().Be(0);
         _sent.Select(e => e.Goals!.Single().Name).Should().Equal("purchase", "purchase");
     }
+
+    // A failed timer flush does not re-arm the timer: during an outage the context does not send a
+    // PUT every PublishDelay; the next event or explicit publish carries the events.
+    [Test]
+    [Timeout(20000)]
+    public async Task AFailedTimerFlushDoesNotReArmTheTimer()
+    {
+        _responses.Enqueue(() => Status(503));
+        var factory = Mock.Of<IABsmartlyHttpClientFactory>(x => x.CreateClient() == _httpClient.Object);
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            factory, Mock.Of<IContextDataDeserializer>(), _serializer.Object);
+        var logger = new Mock<IContextEventLogger>();
+        var errorLogged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        logger.Setup(x => x.HandleEvent(It.IsAny<IContext>(), EventType.Error, It.IsAny<object>()))
+            .Callback(() => errorLogged.TrySetResult(true));
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMilliseconds(10) };
+        config.SetUnit("session_id", "e791e240fcd3df7d238cfc285f475e8152fcc0ec");
+        var context = Context.CreateWithData(config, _data, Clock.Fixed(1_620_000_000_000L),
+            Mock.Of<IContextDataProvider>(), new DefaultContextPublisher(service), logger.Object,
+            new DefaultVariableParser(), new AudienceMatcher(new DefaultAudienceDeserializer()), null);
+
+        context.Track("purchase", null!);
+        await errorLogged.Task;
+        await Task.Delay(300);
+
+        _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Once);
+        context.PendingCount.Should().Be(1);
+    }
 }
