@@ -308,7 +308,8 @@ public class HermeticHttpServerTests
     {
         _putStatuses.Enqueue(status);
         var sdk = BuildSdk();
-        var config = new ContextConfig();
+        // No publish timer: only the explicit publishes below may take the scripted status.
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
         config.SetUnit("session_id", "retry-unit-1");
         var context = await sdk.CreateContextAsync(config);
         context.IsReady().Should().BeTrue();
