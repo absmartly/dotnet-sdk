@@ -301,6 +301,35 @@ public class DefaultPublisherRetryTests
         PublishOutcomes().Should().Equal(EventType.Error, EventType.Publish);
     }
 
+    // The README's pattern for keeping a block's own exception: dispose in the caller's finally and
+    // catch the failure there (not await using, whose second disposal would replace it). The block's
+    // exception surfaces, and the events stay queued on the open context.
+    [Test]
+    public async Task DisposingInFinallyKeepsTheBlocksExceptionAndTheEvents()
+    {
+        for (var i = 0; i < 3; i++) _responses.Enqueue(() => Status(401));
+        var context = CreateContext();
+
+        var act = async () =>
+        {
+            try
+            {
+                context.Track("purchase", null!);
+                throw new ArgumentException("block");
+            }
+            finally
+            {
+                try { await context.DisposeAsync(); }
+                catch (InvalidOperationException) { }
+            }
+        };
+
+        await act.Should().ThrowExactlyAsync<ArgumentException>().WithMessage("block");
+        context.IsClosed().Should().BeFalse();
+        context.PendingCount.Should().Be(1);
+        PublishOutcomes().Should().Equal(EventType.Error);
+    }
+
     // The publish timer's flush keeps a failed batch: the next explicit publish sends it.
     [Test]
     [Timeout(20000)]
