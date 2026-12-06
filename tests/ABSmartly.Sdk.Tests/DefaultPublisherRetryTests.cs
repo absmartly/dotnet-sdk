@@ -5,11 +5,11 @@ using ABSmartly.Time;
 
 namespace ABSmartly.Sdk.Tests;
 
-// 1.6.1: the default publisher over the real ABSmartlyService raises a publish failure a retry can
-// fix (HTTP 408, 429 or 5xx, or a transport error after sending), so the context keeps the events
-// queued and the next publish or close sends them again, as the JavaScript and Java SDKs. A failure
-// a retry cannot fix (another 4xx, an event that could not be serialized) is logged and dropped, as
-// in 1.6.0.
+// The default publisher over the real ABSmartlyService raises every undelivered publish, so the
+// context keeps the events queued and the next publish or close sends them again, as the Java SDK
+// (Client.publish fails on any non-2xx; onPublishFailure re-queues). 1.6.1 did this for HTTP 408,
+// 429 and 5xx and a transport error or timeout; 1.6.2 does it for any other 4xx and an event that
+// could not be serialized too, which 1.6.1 logged and dropped.
 [TestFixture]
 public class DefaultPublisherRetryTests
 {
@@ -93,6 +93,7 @@ public class DefaultPublisherRetryTests
         _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Exactly(2));
     }
 
+    // 1.6.2: a 4xx the Collector rejects is kept too, as the Java SDK; 1.6.1 dropped it.
     [TestCase(400)]
     [TestCase(401)]
     [TestCase(403)]
@@ -102,18 +103,40 @@ public class DefaultPublisherRetryTests
     [TestCase(413)]
     [TestCase(422)]
     [TestCase(499)]
-    public void ANonRetryableStatusIsLoggedAndDropped(int status)
+    public void ANonRetryableStatusKeepsTheEventsQueuedForTheNextPublish(int status)
     {
         _responses.Enqueue(() => Status(status));
         var context = CreateContext();
         context.GetTreatment("exp_test_ab");
         context.Track("purchase", null!);
 
-        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
-        context.PendingCount.Should().Be(0);
-        PublishOutcomes().Should().Equal(EventType.Publish);
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>()
+            .WithMessage("Publish failed: the collector did not accept the events.");
+        context.PendingCount.Should().Be(2);
+        PublishOutcomes().Should().Equal(EventType.Error);
 
         context.Publish();
+        context.PendingCount.Should().Be(0);
+        PublishOutcomes().Should().Equal(EventType.Error, EventType.Publish);
+        _sent.Should().HaveCount(2);
+        _sent[1].Exposures.Should().Equal(_sent[0].Exposures, "the same exposure is sent again, once");
+        _sent[1].Goals.Should().Equal(_sent[0].Goals);
+        _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Exactly(2));
+    }
+
+    // A success clears the queue: nothing is sent again.
+    [Test]
+    public void ASuccessfulPublishClearsTheQueue()
+    {
+        var context = CreateContext();
+        context.GetTreatment("exp_test_ab");
+        context.Track("purchase", null!);
+
+        context.Publish();
+        context.PendingCount.Should().Be(0);
+        PublishOutcomes().Should().Equal(EventType.Publish);
+        context.Publish();
+        context.Close();
         _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Once);
     }
 
@@ -144,29 +167,55 @@ public class DefaultPublisherRetryTests
         context.PendingCount.Should().Be(1);
     }
 
+    // 1.6.2: an event the serializer could not write is kept too, as the Java SDK (a serializer
+    // failure fails its publish future); 1.6.1 dropped it. The next publish serializes it again.
     [Test]
-    public void ASerializerFailureIsLoggedAndDropped()
+    public void ASerializerFailureKeepsTheEventsForTheNextPublish()
     {
-        _serializer.Setup(x => x.Serialize(It.IsAny<PublishEvent>())).Throws(new InvalidOperationException("cycle"));
+        var calls = 0;
+        _serializer.Setup(x => x.Serialize(It.IsAny<PublishEvent>())).Returns<PublishEvent>(e =>
+        {
+            if (++calls == 1) throw new InvalidOperationException("cycle");
+            _sent.Add(e);
+            return new byte[] { (byte)'{', (byte)'}' };
+        });
         var context = CreateContext();
+        context.GetTreatment("exp_test_ab");
         context.Track("purchase", null!);
 
-        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
-        context.PendingCount.Should().Be(0);
-        PublishOutcomes().Should().Equal(EventType.Publish);
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(2);
+        PublishOutcomes().Should().Equal(EventType.Error);
         _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Never);
+
+        context.Publish();
+        context.PendingCount.Should().Be(0);
+        PublishOutcomes().Should().Equal(EventType.Error, EventType.Publish);
+        _sent.Should().ContainSingle();
+        _sent[0].Exposures!.Select(x => x.Name).Should().Equal("exp_test_ab");
+        _sent[0].Goals!.Select(g => g.Name).Should().Equal("purchase");
     }
 
     [Test]
-    public void ASerializerReturningNullIsLoggedAndDropped()
+    public void ASerializerReturningNullKeepsTheEventsForTheNextPublish()
     {
-        _serializer.Setup(x => x.Serialize(It.IsAny<PublishEvent>())).Returns((byte[])null!);
+        var calls = 0;
+        _serializer.Setup(x => x.Serialize(It.IsAny<PublishEvent>())).Returns<PublishEvent>(e =>
+        {
+            if (++calls == 1) return null!;
+            _sent.Add(e);
+            return new byte[] { (byte)'{', (byte)'}' };
+        });
         var context = CreateContext();
         context.Track("purchase", null!);
 
-        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
-        context.PendingCount.Should().Be(0);
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
         _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Never);
+
+        context.Publish();
+        context.PendingCount.Should().Be(0);
+        _sent.Single().Goals!.Select(g => g.Name).Should().Equal("purchase");
     }
 
     // Events queued after a failed publish go out with the restored ones, after them.
@@ -184,6 +233,33 @@ public class DefaultPublisherRetryTests
 
         context.PendingCount.Should().Be(0);
         _sent[1].Goals!.Select(g => g.Name).Should().Equal("first", "second");
+    }
+
+    // Events queued while the failing PUT is in flight go after the restored batch, which keeps its
+    // original order, as the Java and JavaScript SDKs (the batch is put back at the front).
+    [TestCase(400)]
+    [TestCase(503)]
+    public void EventsQueuedDuringAFailedPublishGoAfterTheRestoredOnes(int status)
+    {
+        Context context = null!;
+        _responses.Enqueue(() =>
+        {
+            context.GetTreatment("exp_test_abc");
+            context.Track("during", null!);
+            return Status(status);
+        });
+        context = CreateContext();
+        context.GetTreatment("exp_test_ab");
+        context.Track("first", null!);
+        context.Track("second", null!);
+
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(5);
+
+        context.Publish();
+        context.PendingCount.Should().Be(0);
+        _sent[1].Exposures!.Select(x => x.Name).Should().Equal("exp_test_ab", "exp_test_abc");
+        _sent[1].Goals!.Select(g => g.Name).Should().Equal("first", "second", "during");
     }
 
     // The close keeps a failed batch too: the context stays open and a later close delivers it.
@@ -205,17 +281,24 @@ public class DefaultPublisherRetryTests
         PublishOutcomes().Should().Equal(EventType.Error, EventType.Publish);
     }
 
-    // A non-retryable failure on close seals the context, as in 1.6.0.
+    // 1.6.2: a 4xx on close fails it as well, as the Java SDK's closeAsync: the context stays open
+    // with the events queued, and a later close delivers them (1.6.1 sealed it and dropped them).
     [Test]
-    public async Task ANonRetryableFailureOnCloseStillCloses()
+    public async Task ANonRetryableFailureOnCloseLeavesTheContextOpen()
     {
         _responses.Enqueue(() => Status(400));
         var context = CreateContext();
         context.Track("purchase", null!);
 
+        await FluentActions.Awaiting(() => context.FinalizeAsync()).Should().ThrowAsync<InvalidOperationException>();
+        context.IsFinalized.Should().BeFalse();
+        context.PendingCount.Should().Be(1);
+
         await context.FinalizeAsync();
         context.IsFinalized.Should().BeTrue();
         context.PendingCount.Should().Be(0);
+        _sent.Should().HaveCount(2);
+        PublishOutcomes().Should().Equal(EventType.Error, EventType.Publish);
     }
 
     // The publish timer's flush keeps a failed batch: the next explicit publish sends it.
