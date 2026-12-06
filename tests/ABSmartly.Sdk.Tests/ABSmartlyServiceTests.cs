@@ -290,8 +290,11 @@ public class ABSmartlyServiceTests
     }
 
     // Every undelivered publish returns false, so DefaultContextPublisher raises it and the context
-    // keeps the events, as the Java SDK: any non-2xx status, a transport failure or timeout, and an
-    // event the serializer could not write.
+    // keeps the events, as the Java SDK: any non-2xx status (a final 3xx too: the HTTP client follows
+    // redirects, so one that reaches the SDK was not delivered), a transport failure or timeout, and
+    // an event the serializer could not write.
+    [TestCase(304)]
+    [TestCase(307)]
     [TestCase(400)]
     [TestCase(401)]
     [TestCase(404)]
@@ -311,6 +314,24 @@ public class ABSmartlyServiceTests
             .Returns(() => GetResponse((HttpStatusCode)status, Array.Empty<byte>()));
 
         (await service.PublishAsync(publishEvent)).Should().BeFalse();
+    }
+
+    // Every 2xx is a delivered publish, as the Java SDK's (code / 100) == 2: none is raised or re-sent.
+    [TestCase(200)]
+    [TestCase(201)]
+    [TestCase(202)]
+    [TestCase(204)]
+    [TestCase(299)]
+    public async Task Any2xxStatusIsReportedDelivered(int status)
+    {
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, _deserializer, _serializer);
+        var publishEvent = new PublishEvent();
+        Mock.Get(_serializer).Setup(x => x.Serialize(publishEvent)).Returns(Array.Empty<byte>());
+        Mock.Get(_httpClient).Setup(x => x.PutAsync("https://localhost/v1/context", It.IsAny<HttpContent>()))
+            .Returns(() => GetResponse((HttpStatusCode)status, Array.Empty<byte>()));
+
+        (await service.PublishAsync(publishEvent)).Should().BeTrue();
     }
 
     [Test]

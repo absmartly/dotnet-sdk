@@ -6,7 +6,9 @@ using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using ABSmartly.DependencyInjection;
 using ABSmartly.Services;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json.Linq;
 
@@ -327,6 +329,41 @@ public class HermeticHttpServerTests
         var puts = _requests.Where(r => r.Method == "PUT").Select(r => JObject.Parse(r.Body)).ToList();
         puts.Should().HaveCount(2);
         puts[1]["goals"].Should().BeEquivalentTo(puts[0]["goals"], "the rejected goal is sent again");
+    }
+
+    // The HTTP client AddABsmartly registers retries a PUT on a transport failure, 408 or 5xx up to
+    // HttpClientConfig.MaxRetries times (5 by default, as the Java and JavaScript SDKs) before the
+    // publish fails and the context keeps the events; a 4xx other than 408 is not retried. A request
+    // the Collector committed but answered with an error can therefore arrive more than once.
+    [TestCase(503, 6)]
+    [TestCase(408, 6)]
+    [TestCase(400, 1)]
+    public async Task TheRegisteredHttpClientRetriesATransientPutStatusMaxRetriesTimes(int status, int puts)
+    {
+        for (var i = 0; i < 10; i++) _putStatuses.Enqueue(status);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        var httpClientConfig = HttpClientConfig.CreateDefault();
+        httpClientConfig.RetryInterval = 1;
+        services.AddABsmartly(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Endpoint"] = _baseUrl,
+            ["ApiKey"] = ApiKey,
+            ["Application"] = Application,
+            ["Environment"] = Environment
+        }).Build(), httpClientConfig);
+        using var provider = services.BuildServiceProvider();
+        var sdk = provider.GetRequiredService<ABsmartly.Sdk>();
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
+        config.SetUnit("session_id", "retry-unit-2");
+        var context = await sdk.CreateContextAsync(config);
+        context.IsReady().Should().BeTrue();
+        context.Track("purchase", null!);
+
+        await FluentActions.Awaiting(() => context.PublishAsync()).Should().ThrowAsync<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
+        _requests.Count(r => r.Method == "PUT").Should().Be(puts);
+        httpClientConfig.MaxRetries.Should().Be(5);
     }
 
     // A switchback clustered on environment, in a context created after the configuration changed
