@@ -333,10 +333,12 @@ public class HermeticHttpServerTests
 
     // The HTTP client AddABsmartly registers retries a PUT on a transport failure, 408 or 5xx up to
     // HttpClientConfig.MaxRetries times (5 by default, as the Java and JavaScript SDKs) before the
-    // publish fails and the context keeps the events; a 4xx other than 408 is not retried. A request
-    // the Collector committed but answered with an error can therefore arrive more than once.
+    // publish fails and the context keeps the events; a 4xx other than 408, including a 429, is not
+    // retried. A request the Collector committed but answered with an error can therefore arrive more
+    // than once.
     [TestCase(503, 6)]
     [TestCase(408, 6)]
+    [TestCase(429, 1)]
     [TestCase(400, 1)]
     public async Task TheRegisteredHttpClientRetriesATransientPutStatusMaxRetriesTimes(int status, int puts)
     {
