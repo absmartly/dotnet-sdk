@@ -41,8 +41,7 @@ public class DefaultContextEventHandlerTests
         Mock.Get(_client).Verify(x => x.PublishAsync(_event), Times.Once);
     }
 
-    // 1.6.2: a client result of false (any undelivered publish) is raised, as the Java SDK, so the
-    // context keeps the events; true never is.
+    // A false client result is raised; a true result completes normally.
     [TestCase(false, true)]
     [TestCase(true, false)]
     public async Task RaisesEveryUndeliveredPublish(bool published, bool raises)

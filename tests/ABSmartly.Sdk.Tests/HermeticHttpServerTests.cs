@@ -302,9 +302,8 @@ public class HermeticHttpServerTests
         puts.Skip(1).Select(b => (b["goals"] as JArray)?.Count).Should().Equal(new int?[] { 1, 1 }, "the rejected goal PUT is retried");
     }
 
-    // An ordinary (unsplit) publish the Collector does not accept is raised and kept, so the next
-    // publish sends the same body again, as the Java SDK: a 503 since 1.6.1, and a 4xx since 1.6.2
-    // (1.6.1 logged and dropped it).
+    // An ordinary publish the Collector does not accept is raised and kept; the next publish sends
+    // the tracked goal again.
     [TestCase(503)]
     [TestCase(400)]
     [TestCase(401)]

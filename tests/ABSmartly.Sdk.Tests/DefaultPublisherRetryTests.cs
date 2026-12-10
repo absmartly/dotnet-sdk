@@ -5,11 +5,8 @@ using ABSmartly.Time;
 
 namespace ABSmartly.Sdk.Tests;
 
-// The default publisher over the real ABSmartlyService raises every undelivered publish, so the
-// context keeps the events queued and the next publish or close sends them again, as the Java SDK
-// (Client.publish fails on any non-2xx; onPublishFailure re-queues). 1.6.1 did this for HTTP 408,
-// 429 and 5xx and a transport error or timeout; 1.6.2 does it for any other 4xx and an event that
-// could not be serialized too, which 1.6.1 logged and dropped.
+// The default publisher raises every undelivered publish, so Context keeps the events queued and
+// the next publish or close sends them again, as the Java SDK.
 [TestFixture]
 public class DefaultPublisherRetryTests
 {
@@ -165,8 +162,6 @@ public class DefaultPublisherRetryTests
         context.PendingCount.Should().Be(1);
     }
 
-    // 1.6.2: an event the serializer could not write is kept too, as the Java SDK (a serializer
-    // failure fails its publish future); 1.6.1 dropped it. The next publish serializes it again.
     [Test]
     public void ASerializerFailureKeepsTheEventsForTheNextPublish()
     {
@@ -279,8 +274,6 @@ public class DefaultPublisherRetryTests
         PublishOutcomes().Should().Equal(EventType.Error, EventType.Publish);
     }
 
-    // 1.6.2: a 4xx on close fails it as well, as the Java SDK's closeAsync: the context stays open
-    // with the events queued, and a later close delivers them (1.6.1 sealed it and dropped them).
     [Test]
     public async Task ANonRetryableFailureOnCloseLeavesTheContextOpen()
     {

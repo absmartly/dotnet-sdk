@@ -248,9 +248,7 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         accept.Should().BeEmpty();
     }
 
-    // The first split request is not delivered: the whole batch stays queued and the
-    // retry is split the same way (the exposure still has a later linked unit), so it raises again
-    // while the failure lasts, and once the Collector accepts it each request goes once.
+    // A failed first split request is restored and retried with the same split.
     [Test]
     [Timeout(20000)]
     public async Task AFailedFirstSplitRequestIsRetriedSplitAgain()
@@ -285,9 +283,7 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         accept.Should().BeEmpty();
     }
 
-    // 1.6.2: a split request the client reports undelivered for any reason (ABSmartlyService returns
-    // false for every non-2xx status, including a 4xx, and for an event that could not be serialized)
-    // is raised and kept with the requests after it, as the Java SDK; the close sends it again.
+    // An undelivered split request is restored with the requests after it; close retries it.
     [Test]
     public void AnyUndeliveredSplitRequestIsKeptForTheClose()
     {
