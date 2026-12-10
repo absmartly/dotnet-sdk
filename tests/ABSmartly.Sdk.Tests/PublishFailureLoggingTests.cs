@@ -32,7 +32,6 @@ public class PublishFailureLoggingTests
         }
     }
 
-    // A cycle the serializer cannot write: an attribute value that refers to itself.
     private sealed class SelfReferencing
     {
         public SelfReferencing Self => this;

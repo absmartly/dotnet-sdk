@@ -248,7 +248,6 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         accept.Should().BeEmpty();
     }
 
-    // A failed first split request is restored and retried with the same split.
     [Test]
     [Timeout(20000)]
     public async Task AFailedFirstSplitRequestIsRetriedSplitAgain()
@@ -283,7 +282,6 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         accept.Should().BeEmpty();
     }
 
-    // An undelivered split request is restored with the requests after it; close retries it.
     [Test]
     public void AnyUndeliveredSplitRequestIsKeptForTheClose()
     {

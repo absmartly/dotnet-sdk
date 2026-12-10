@@ -529,9 +529,12 @@ app.MapGet("/", async (ABsmartly.Sdk absmartly, HttpContext httpContext) =>
     }
     finally
     {
-        // A failed final publish keeps its events queued and must not fail the request.
+        // Keeps the request successful when the final publish fails, by giving up on that batch: its
+        // events stay queued on this open context, but nothing keeps a reference to it, so a later
+        // request (even with the same session) creates a new context and never retries them. To retry
+        // the batch, keep this context and close it again later.
         try { await context.DisposeAsync(); }
-        catch (InvalidOperationException) { /* log it; the events stay queued on the open context */ }
+        catch (InvalidOperationException) { /* log it */ }
     }
 });
 

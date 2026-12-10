@@ -41,7 +41,6 @@ public class DefaultContextEventHandlerTests
         Mock.Get(_client).Verify(x => x.PublishAsync(_event), Times.Once);
     }
 
-    // A false client result is raised; a true result completes normally.
     [TestCase(false, true)]
     [TestCase(true, false)]
     public async Task RaisesEveryUndeliveredPublish(bool published, bool raises)
