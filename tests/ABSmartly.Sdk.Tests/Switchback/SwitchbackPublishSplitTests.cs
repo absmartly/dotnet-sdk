@@ -319,7 +319,6 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         sent[1].Exposures.Should().BeNull("the delivered exposure is not sent again");
     }
 
-    // A flush that is not split raises an undelivered publish too: the batch stays queued.
     [Test]
     public void AnUnsplitFlushWithSwitchbacksRaisesAnUndeliveredPublish()
     {
@@ -338,8 +337,6 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         client.VerifyNoOtherCalls();
     }
 
-    // 1.6.2: without switchbacks an undelivered publish is raised and kept as well (1.6.1 logged and
-    // dropped one a retry could not fix).
     [Test]
     public void WithoutSwitchbacksAnUndeliveredPublishIsRaisedAndKept()
     {

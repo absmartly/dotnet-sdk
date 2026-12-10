@@ -328,6 +328,8 @@ public class HermeticHttpServerTests
         context.PendingCount.Should().Be(0);
         var puts = _requests.Where(r => r.Method == "PUT").Select(r => JObject.Parse(r.Body)).ToList();
         puts.Should().HaveCount(2);
+        foreach (var put in puts)
+            put["goals"]!.Select(g => (string?)g["name"]).Should().Equal(new[] { "purchase" }, "each PUT carries the tracked goal");
         puts[1]["goals"].Should().BeEquivalentTo(puts[0]["goals"], "the rejected goal is sent again");
     }
 
@@ -336,16 +338,20 @@ public class HermeticHttpServerTests
     // publish fails and the context keeps the events; a 4xx other than 408, including a 429, is not
     // retried. A request the Collector committed but answered with an error can therefore arrive more
     // than once.
-    [TestCase(503, 6)]
-    [TestCase(408, 6)]
-    [TestCase(429, 1)]
-    [TestCase(400, 1)]
-    public async Task TheRegisteredHttpClientRetriesATransientPutStatusMaxRetriesTimes(int status, int puts)
+    [TestCase(503, 5, 6)]
+    [TestCase(408, 5, 6)]
+    [TestCase(429, 5, 1)]
+    [TestCase(400, 5, 1)]
+    [TestCase(503, 2, 3)]
+    [TestCase(408, 2, 3)]
+    public async Task TheRegisteredHttpClientRetriesATransientPutStatusMaxRetriesTimes(int status, int maxRetries, int puts)
     {
         for (var i = 0; i < 10; i++) _putStatuses.Enqueue(status);
         var services = new ServiceCollection();
         services.AddLogging();
         var httpClientConfig = HttpClientConfig.CreateDefault();
+        HttpClientConfig.CreateDefault().MaxRetries.Should().Be(5, "the default the first cases rely on");
+        httpClientConfig.MaxRetries = maxRetries;
         httpClientConfig.RetryInterval = 1;
         services.AddABsmartly(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -365,7 +371,6 @@ public class HermeticHttpServerTests
         await FluentActions.Awaiting(() => context.PublishAsync()).Should().ThrowAsync<InvalidOperationException>();
         context.PendingCount.Should().Be(1);
         _requests.Count(r => r.Method == "PUT").Should().Be(puts);
-        httpClientConfig.MaxRetries.Should().Be(5);
     }
 
     // A switchback clustered on environment, in a context created after the configuration changed

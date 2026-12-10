@@ -93,7 +93,6 @@ public class DefaultPublisherRetryTests
         _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Exactly(2));
     }
 
-    // 1.6.2: a 4xx the Collector rejects is kept too, as the Java SDK; 1.6.1 dropped it.
     [TestCase(400)]
     [TestCase(401)]
     [TestCase(403)]
@@ -124,7 +123,6 @@ public class DefaultPublisherRetryTests
         _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Exactly(2));
     }
 
-    // A success clears the queue: nothing is sent again.
     [Test]
     public void ASuccessfulPublishClearsTheQueue()
     {
