@@ -518,13 +518,21 @@ app.MapGet("/", async (ABsmartly.Sdk absmartly, HttpContext httpContext) =>
     var config = new ContextConfig()
         .SetUnit("session_id", sessionId);
 
-    await using var context = (Context)await absmartly.CreateContextAsync(config);
+    var context = (Context)await absmartly.CreateContextAsync(config);
+    try
+    {
+        var treatment = context.GetTreatment("exp_test_experiment");
 
-    var treatment = context.GetTreatment("exp_test_experiment");
-
-    return treatment == 0
-        ? Results.Text("<h1>Control Group</h1>", "text/html")
-        : Results.Text("<h1>Treatment Group</h1>", "text/html");
+        return treatment == 0
+            ? Results.Text("<h1>Control Group</h1>", "text/html")
+            : Results.Text("<h1>Treatment Group</h1>", "text/html");
+    }
+    finally
+    {
+        // A failed final publish keeps its events queued and must not fail the request.
+        try { await context.DisposeAsync(); }
+        catch (InvalidOperationException) { /* log it; the events stay queued on the open context */ }
+    }
 });
 
 app.Run();
@@ -580,6 +588,7 @@ public class HomeController : Controller
         var config = new ContextConfig()
             .SetUnit("session_id", sessionId);
 
+        // `await using` throws if the final publish fails; see the Minimal APIs example to catch it.
         await using var context = (Context)await _absmartly.CreateContextAsync(config);
 
         var treatment = context.GetTreatment("exp_test_experiment");
@@ -660,6 +669,7 @@ public class IndexModel : PageModel
         var config = new ContextConfig()
             .SetUnit("session_id", sessionId);
 
+        // `await using` throws if the final publish fails; see the Minimal APIs example to catch it.
         await using var context = (Context)await _absmartly.CreateContextAsync(config);
 
         Treatment = context.GetTreatment("exp_test_experiment");
@@ -709,6 +719,7 @@ app.Run();
         var config = new ContextConfig()
             .SetUnit("session_id", Guid.NewGuid().ToString());
 
+        // `await using` throws if the final publish fails; see the Minimal APIs example to catch it.
         await using var context = (Context)await Sdk.CreateContextAsync(config);
 
         treatment = context.GetTreatment("exp_test_experiment");
