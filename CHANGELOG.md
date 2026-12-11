@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.6.2 (unreleased)
+## 1.6.2 (2026-12-11)
 
 There are no source or binary API breaks against 1.6.1, enforced at build time by package validation against the published 1.6.1 package.
 
