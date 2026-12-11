@@ -23,6 +23,7 @@ public class DefaultContextEventHandlerTests
     [Test]
     public async Task TestCallsServiceClient()
     {
+        Mock.Get(_client).Setup(x => x.PublishAsync(_event)).ReturnsAsync(true);
         await _handler.PublishAsync(_context, _event);
 
         Mock.Get(_client).Verify(x => x.PublishAsync(_event), Times.Once);
@@ -40,20 +41,12 @@ public class DefaultContextEventHandlerTests
         Mock.Get(_client).Verify(x => x.PublishAsync(_event), Times.Once);
     }
 
-    // 1.6.1: a client result of false with a failure a retry can fix is raised; true never is, and a
-    // false that a retry cannot fix is only logged by the client.
-    [TestCase(false, true, true)]
-    [TestCase(false, false, false)]
-    [TestCase(true, true, false)]
-    [TestCase(true, false, false)]
-    public async Task RaisesOnlyAFailureARetryCanFix(bool published, bool retryable, bool raises)
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    public async Task RaisesEveryUndeliveredPublish(bool published, bool raises)
     {
         var publishEvent = new PublishEvent();
-        Mock.Get(_client).Setup(x => x.PublishAsync(publishEvent)).Returns(() =>
-        {
-            publishEvent.RetryableFailure = retryable;
-            return Task.FromResult(published);
-        });
+        Mock.Get(_client).Setup(x => x.PublishAsync(publishEvent)).ReturnsAsync(published);
         var act = async () => await new DefaultContextPublisher(_client).PublishAsync(_context, publishEvent);
 
         if (raises)

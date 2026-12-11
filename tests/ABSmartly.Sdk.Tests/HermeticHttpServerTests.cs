@@ -6,7 +6,9 @@ using System.Net;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using ABSmartly.DependencyInjection;
 using ABSmartly.Services;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json.Linq;
 
@@ -300,11 +302,12 @@ public class HermeticHttpServerTests
         puts.Skip(1).Select(b => (b["goals"] as JArray)?.Count).Should().Equal(new int?[] { 1, 1 }, "the rejected goal PUT is retried");
     }
 
-    // 1.6.1: an ordinary (unsplit) publish the Collector answers with 503 is raised and kept, so the
-    // next publish sends the same body again; a 400 is logged and dropped, as in 1.6.0.
-    [TestCase(503, true)]
-    [TestCase(400, false)]
-    public async Task AnUnsplitPublishIsRetriedOnlyAfterARetryableStatus(int status, bool retried)
+    [TestCase(503)]
+    [TestCase(400)]
+    [TestCase(401)]
+    [TestCase(413)]
+    [TestCase(422)]
+    public async Task AnUnacceptedPublishIsRetriedByTheNextPublish(int status)
     {
         _putStatuses.Enqueue(status);
         var sdk = BuildSdk();
@@ -315,23 +318,56 @@ public class HermeticHttpServerTests
         context.IsReady().Should().BeTrue();
         context.Track("purchase", null!);
 
-        if (retried)
-        {
-            await FluentActions.Awaiting(() => context.PublishAsync()).Should().ThrowAsync<InvalidOperationException>();
-            context.PendingCount.Should().Be(1);
-        }
-        else
-        {
-            await context.PublishAsync();
-            context.PendingCount.Should().Be(0);
-        }
+        await FluentActions.Awaiting(() => context.PublishAsync()).Should().ThrowAsync<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
 
         await context.PublishAsync();
         context.PendingCount.Should().Be(0);
         var puts = _requests.Where(r => r.Method == "PUT").Select(r => JObject.Parse(r.Body)).ToList();
-        puts.Should().HaveCount(retried ? 2 : 1);
-        if (retried)
-            puts[1]["goals"].Should().BeEquivalentTo(puts[0]["goals"], "the rejected goal is sent again");
+        puts.Should().HaveCount(2);
+        foreach (var put in puts)
+            put["goals"]!.Select(g => (string?)g["name"]).Should().Equal(new[] { "purchase" }, "each PUT carries the tracked goal");
+        puts[1]["goals"].Should().BeEquivalentTo(puts[0]["goals"], "the rejected goal is sent again");
+    }
+
+    // The HTTP client AddABsmartly registers retries a PUT on a transport failure, 408 or 5xx up to
+    // HttpClientConfig.MaxRetries times (5 by default, as the Java and JavaScript SDKs) before the
+    // publish fails and the context keeps the events; a 4xx other than 408, including a 429, is not
+    // retried. A request the Collector committed but answered with an error can therefore arrive more
+    // than once.
+    [TestCase(503, 5, 6)]
+    [TestCase(408, 5, 6)]
+    [TestCase(429, 5, 1)]
+    [TestCase(400, 5, 1)]
+    [TestCase(503, 2, 3)]
+    [TestCase(408, 2, 3)]
+    public async Task TheRegisteredHttpClientRetriesATransientPutStatusMaxRetriesTimes(int status, int maxRetries, int puts)
+    {
+        for (var i = 0; i < 10; i++) _putStatuses.Enqueue(status);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        var httpClientConfig = HttpClientConfig.CreateDefault();
+        HttpClientConfig.CreateDefault().MaxRetries.Should().Be(5, "the default the first cases rely on");
+        httpClientConfig.MaxRetries = maxRetries;
+        httpClientConfig.RetryInterval = 1;
+        services.AddABsmartly(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Endpoint"] = _baseUrl,
+            ["ApiKey"] = ApiKey,
+            ["Application"] = Application,
+            ["Environment"] = Environment
+        }).Build(), httpClientConfig);
+        using var provider = services.BuildServiceProvider();
+        var sdk = provider.GetRequiredService<ABsmartly.Sdk>();
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
+        config.SetUnit("session_id", "retry-unit-2");
+        var context = await sdk.CreateContextAsync(config);
+        context.IsReady().Should().BeTrue();
+        context.Track("purchase", null!);
+
+        await FluentActions.Awaiting(() => context.PublishAsync()).Should().ThrowAsync<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
+        _requests.Count(r => r.Method == "PUT").Should().Be(puts);
     }
 
     // A switchback clustered on environment, in a context created after the configuration changed

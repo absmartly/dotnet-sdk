@@ -211,8 +211,8 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
     }
 
     // The default publisher over a client that delivers the first split request and reports the
-    // second undelivered with a failure a retry can fix (ABSmartlyService: a transport error, 408,
-    // 429 or 5xx): the flush fails, the second request's events stay queued, and the close retries
+    // second undelivered (ABSmartlyService: a transport error or timeout, any non-2xx status, or an
+    // event that could not be serialized): the flush fails, the second request's events stay queued, and the close retries
     // them (only them: the delivered exposure is not sent again).
     [Test]
     [Timeout(20000)]
@@ -225,7 +225,6 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         {
             var delivered = accept.Dequeue();
             if (delivered) sent.Add(e);
-            else e.RetryableFailure = true;
             return Task.FromResult(delivered);
         });
         Publisher = new DefaultContextPublisher(client.Object);
@@ -249,9 +248,6 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         accept.Should().BeEmpty();
     }
 
-    // The first split request fails in a way a retry can fix: the whole batch stays queued and the
-    // retry is split the same way (the exposure still has a later linked unit), so it raises again
-    // while the failure lasts, and once the Collector accepts it each request goes once.
     [Test]
     [Timeout(20000)]
     public async Task AFailedFirstSplitRequestIsRetriedSplitAgain()
@@ -263,7 +259,6 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         {
             var delivered = accept.Dequeue();
             if (delivered) sent.Add(e);
-            else e.RetryableFailure = true;
             return Task.FromResult(delivered);
         });
         Publisher = new DefaultContextPublisher(client.Object);
@@ -287,14 +282,18 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         accept.Should().BeEmpty();
     }
 
-    // A split request that failed in a way a retry cannot fix (an event that could not be serialized,
-    // a 4xx) is logged and dropped as in 1.5.0, so it cannot block later publishes or the close.
     [Test]
-    public void ASplitRequestThatCannotSucceedIsNotRetried()
+    public void AnyUndeliveredSplitRequestIsKeptForTheClose()
     {
         var calls = 0;
+        var sent = new List<PublishEvent>();
         var client = new Mock<IABSmartlyServiceClient>();
-        client.Setup(x => x.PublishAsync(It.IsAny<PublishEvent>())).Returns<PublishEvent>(_ => Task.FromResult(++calls != 2));
+        client.Setup(x => x.PublishAsync(It.IsAny<PublishEvent>())).Returns<PublishEvent>(e =>
+        {
+            var delivered = ++calls != 2;
+            if (delivered) sent.Add(e);
+            return Task.FromResult(delivered);
+        });
         Publisher = new DefaultContextPublisher(client.Object);
         var context = CreateContext(DataOf(Linked()));
         Clock.Now = Anchor + Hour + 1;
@@ -303,24 +302,22 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         context.SetUnit("user_id", "u1");
         context.Track("purchase", null!);
 
-        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
-        context.PendingCount.Should().Be(0);
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(1, "the undelivered goal request stays queued");
         context.Track("refund", null!);
         context.Close();
         context.IsClosed().Should().BeTrue();
+        context.PendingCount.Should().Be(0);
         calls.Should().Be(3);
+        sent[1].Goals!.Select(g => g.Name).Should().Equal("purchase", "refund");
+        sent[1].Exposures.Should().BeNull("the delivered exposure is not sent again");
     }
 
-    // A flush that is not split raises a failure a retry can fix too (1.6.1): the batch stays queued.
     [Test]
-    public void AnUnsplitFlushWithSwitchbacksRaisesARetryableFailure()
+    public void AnUnsplitFlushWithSwitchbacksRaisesAnUndeliveredPublish()
     {
         var client = new Mock<IABSmartlyServiceClient>();
-        client.Setup(x => x.PublishAsync(It.IsAny<PublishEvent>())).Returns<PublishEvent>(e =>
-        {
-            e.RetryableFailure = true;
-            return Task.FromResult(false);
-        });
+        client.Setup(x => x.PublishAsync(It.IsAny<PublishEvent>())).Returns(Task.FromResult(false));
         Publisher = new DefaultContextPublisher(client.Object);
         var context = CreateContext(DataOf(Linked()));
         Clock.Now = Anchor + Hour + 1;
@@ -334,10 +331,8 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         client.VerifyNoOtherCalls();
     }
 
-    // Without switchbacks, a failure a retry cannot fix is logged by the client, not raised, so the
-    // events are dropped as in 1.6.0.
     [Test]
-    public void WithoutSwitchbacksANonRetryableFalseClientResultIsNotRaised()
+    public void WithoutSwitchbacksAnUndeliveredPublishIsRaisedAndKept()
     {
         var client = new Mock<IABSmartlyServiceClient>();
         client.Setup(x => x.PublishAsync(It.IsAny<PublishEvent>())).Returns(Task.FromResult(false));
@@ -346,8 +341,8 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         context.GetTreatment("exp_sb");
         context.Track("purchase", null!);
 
-        FluentActions.Invoking(() => context.Publish()).Should().NotThrow();
-        context.PendingCount.Should().Be(0);
+        FluentActions.Invoking(() => context.Publish()).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(2);
         client.Verify(x => x.PublishAsync(It.IsAny<PublishEvent>()), Times.Once);
     }
 

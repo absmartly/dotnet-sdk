@@ -385,7 +385,7 @@ context.Track("payment", new Dictionary<string, object> {
 
 Sometimes it is necessary to ensure all events have been published to the A/B Smartly collector before proceeding. You can explicitly call the `Publish()` or `PublishAsync()` methods.
 
-If the context's publisher reports a failure by throwing, or by returning a faulted task, the events stay queued (`PendingCount`) and a later `Publish()`, `Close()` or `Dispose()` retries them. The default publisher raises a publish that failed in a way a retry can fix (a transport failure or timeout, or HTTP 408, 429 or 5xx), as the JavaScript and Java SDKs: `Publish()`/`PublishAsync()` throws `InvalidOperationException`, the events stay queued, and the next `Publish()`, `Close()` or `Dispose()` sends them again (the publish timer is not re-armed by the failure: the next queued event or an explicit call carries them). While such a failure lasts, each of those calls raises it and the events stay queued, so `Close()`/`Dispose()`/`FinalizeAsync()` then throw and leave the context open for a retry. In a context with switchback experiments a flush split into several requests stops at the first such failure: that request and the ones after it stay queued, and they are sent again split the same way when they still hold an exposure served before a later linked unit. Other failures (an event that could not be serialized, another 4xx) would fail again, so they are logged and dropped, as before (1.6.0 also dropped the retryable ones, except in a split flush).
+If the context's publisher reports a failure by throwing, or by returning a faulted task, the events stay queued (`PendingCount`) and a later `Publish()`, `Close()` or `Dispose()` retries them. The default publisher raises every publish the Collector did not accept (a transport failure or timeout, any non-2xx status after the HTTP retries, or an event that could not be serialized), as the Java SDK: `Publish()`/`PublishAsync()` throws `InvalidOperationException` (or, with a custom `IABSmartlyServiceClient` that throws, that client's own exception), the events stay queued, and the next `Publish()`, `Close()` or `Dispose()` sends them again (the publish timer is not re-armed by the failure: the next queued event or an explicit call carries them). While such a failure lasts, each of those calls raises it and the events stay queued, so `FinalizeAsync()`/`DisposeAsync()` (and `Close()`/`Dispose()` on a thread without a `SynchronizationContext` that runs on the default `TaskScheduler`) then throw and leave the context open for a retry. These calls wait for a publication already in flight and send again any events it restores, so they throw only when that final publish fails too; if it succeeds they complete normally, and the in-flight failure is reported only as its `Error` event. A synchronous `Close()`/`Dispose()` on a UI or classic ASP.NET thread, or on a custom `TaskScheduler`, does not wait for a publication already in flight (see [Finalizing (Disposing)](#finalizing-disposing)): the close then finishes in the background, and nothing that fails after the call returns can be thrown to that caller. If that publication fails, an `Error` event is logged and the background close sends its events again: when that succeeds the context is sealed, and when it fails another `Error` event is logged and the context stays open with the events queued. Watch the `Error` event to see these failures (`PendingCount` is back to 0 once a retry succeeds). A `FinalizeAsync()` or `DisposeAsync()` called while that close is still in progress waits for it and reports its outcome; one called after it failed starts a new close, which reports only its own outcome. To get the outcome of the close itself, await `FinalizeAsync()` or `DisposeAsync()` instead of the synchronous call (from outside the publisher: a publisher that closes its own context during its publication returns at once, without waiting, as described in [Finalizing (Disposing)](#finalizing-disposing)). In a context with switchback experiments a flush split into several requests stops at the first such failure: that request and the ones after it stay queued, and they are sent again split the same way when they still hold an exposure served before a later linked unit. A failure that repeats (for example a 400 or 401 the Collector keeps returning, or an event the serializer can never write) keeps the events queued and keeps each publish and close failing until it is fixed, as in the Java SDK; `PendingCount` shows how many are waiting. The `Error` event carries only the failure's message (a `string`); the HTTP status is logged through the configured `ILoggerFactory`, and the built-in serializer logs the serializer exception message there. A serializer failure occurs before the HTTP request, so no PUT is sent. Each failed batch goes back ahead of the events queued since, in its own order; two flushes that fail while overlapping each put their batch back at the front, so those two batches can be re-sent in either order. A context whose initial data load failed (`IsFailed()`) is terminal, as in the Java and JavaScript SDKs: its queued events, including any from a publish that failed before it was ready, are dropped rather than retried. (1.6.1 logged and dropped such a failure, and 1.6.0 also dropped a transport failure, timeout, 408, 429 or 5xx, except in a split flush.)
 
 ```csharp
 await context.PublishAsync();
@@ -473,7 +473,7 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 
 | Event      | When                                                        | Data                                                   |
 |:-----------|:------------------------------------------------------------|:-------------------------------------------------------|
-| `Error`    | Context receives an error                                   | `Exception` object                                     |
+| `Error`    | Context receives an error                                   | Error message (`string`)                               |
 | `Ready`    | Context turns ready                                         | `ContextData` used to initialize the context           |
 | `Refresh`  | `Refresh()` method succeeds                                 | `ContextData` used to refresh the context              |
 | `Publish`  | The publisher completes a request (from `Publish()`, `PublishAsync()`, a timed flush or a close) | `PublishEvent` handed to the `IContextPublisher` |
@@ -481,13 +481,13 @@ The data parameter depends on the type of event. Currently, the SDK logs the fol
 | `Goal`     | `Track()` method succeeds                                   | `GoalAchievement` enqueued for publishing              |
 | `Close`    | Context disposal, `Close()` or `FinalizeAsync()` succeeds   | `null`                                                 |
 
-A `Publish` event means the `IContextPublisher` task completed. The default publisher's task completes even when it logs a failure a retry cannot fix instead (the event could not be serialized, or the Collector returned a 4xx other than 408 or 429), so a `Publish` event is not an acknowledgement that the Collector accepted every event; a failure a retry could fix fails the publish instead (see [Publishing Pending Data](#publishing-pending-data)). In a context with switchback experiments one flush or close can send more than one request (see [Switchback Experiments](#switchback-experiments)): each completed request logs its own `Publish` event, in order, and when a later request fails the earlier ones have already been logged before its `Error`.
+A `Publish` event means the `IContextPublisher` task completed. With the default publisher that means the Collector accepted the request (a 2xx status); any other outcome fails the publish and logs an `Error` event instead (see [Publishing Pending Data](#publishing-pending-data)). A custom publisher decides for itself what completing its task means. In a context with switchback experiments one flush or close can send more than one request (see [Switchback Experiments](#switchback-experiments)): each completed request logs its own `Publish` event, in order, and when a later request fails the earlier ones have already been logged before its `Error`.
 
 ## Platform-Specific Examples
 
 All ASP.NET Core examples read the SDK settings from the `ABSmartly` configuration section described in [Dependency Injection Setup](#recommended-dependency-injection-setup) (`Environment`, `Application`, `Endpoint` and `ApiKey` in `appsettings.json`), and register the SDK with `AddABsmartly()`, which also registers the `HttpClient` the SDK uses. The `session_id` examples use ASP.NET Core session state, which needs `AddDistributedMemoryCache()` (or another distributed cache), `AddSession()` and `UseSession()`.
 
-`CreateContextAsync()` returns an `IContext`. The object it returns is a `Context`, which is the type that implements `IAsyncDisposable`, so the examples cast to `Context` to use `await using`. With the default publisher, disposing throws `InvalidOperationException` when the final publish fails in a way a retry can fix (the Collector is unreachable or answers 408, 429 or 5xx) and leaves the events queued on the still-open context (see [Publishing Pending Data](#publishing-pending-data)); catch it around the disposal (or call `FinalizeAsync()` in a `try`) if a request must not fail because of it. When the block itself throws, that exception is replaced by the disposal's, as for any `using` whose `Dispose` throws. To keep the block's own exception, finalize in a `finally` and catch the finalization failure there: `finally { try { await context.FinalizeAsync(); } catch (InvalidOperationException) { /* events stay queued; log, or retry the close later */ } }`.
+`CreateContextAsync()` returns an `IContext`. The object it returns is a `Context`, which is the type that implements `IAsyncDisposable`, so the examples cast to `Context` to use `await using`. With the default publisher, disposing throws `InvalidOperationException` when the final publish fails (the Collector is unreachable, times out or answers a non-2xx status, or an event could not be serialized) and leaves the events queued on the still-open context (see [Publishing Pending Data](#publishing-pending-data)); catch it around the disposal (or call `FinalizeAsync()` in a `try`) if a request must not fail because of it. When the block itself throws, that exception is replaced by the disposal's, as for any `using` whose `Dispose` throws. To keep the block's own exception, do not use `using`/`await using` (it would dispose again after your `finally` and, while the failure lasts, that second disposal's exception would replace the block's): dispose in your own `finally` and catch the failure there: `var context = (Context)await sdk.CreateContextAsync(config); try { /* ... */ } finally { try { await context.DisposeAsync(); } catch (InvalidOperationException) { /* events stay queued on the open context; log, or close it again later */ } }`.
 
 ### Using with ASP.NET Core Minimal APIs
 
@@ -518,13 +518,24 @@ app.MapGet("/", async (ABsmartly.Sdk absmartly, HttpContext httpContext) =>
     var config = new ContextConfig()
         .SetUnit("session_id", sessionId);
 
-    await using var context = (Context)await absmartly.CreateContextAsync(config);
+    var context = (Context)await absmartly.CreateContextAsync(config);
+    try
+    {
+        var treatment = context.GetTreatment("exp_test_experiment");
 
-    var treatment = context.GetTreatment("exp_test_experiment");
-
-    return treatment == 0
-        ? Results.Text("<h1>Control Group</h1>", "text/html")
-        : Results.Text("<h1>Treatment Group</h1>", "text/html");
+        return treatment == 0
+            ? Results.Text("<h1>Control Group</h1>", "text/html")
+            : Results.Text("<h1>Treatment Group</h1>", "text/html");
+    }
+    finally
+    {
+        // Keeps the request successful when the final publish fails, by giving up on that batch: its
+        // events stay queued on this open context, but nothing keeps a reference to it, so a later
+        // request (even with the same session) creates a new context and never retries them. To retry
+        // the batch, keep this context and close it again later.
+        try { await context.DisposeAsync(); }
+        catch (InvalidOperationException) { /* log it */ }
+    }
 });
 
 app.Run();
@@ -580,6 +591,7 @@ public class HomeController : Controller
         var config = new ContextConfig()
             .SetUnit("session_id", sessionId);
 
+        // `await using` throws if the final publish fails; see the Minimal APIs example to catch it.
         await using var context = (Context)await _absmartly.CreateContextAsync(config);
 
         var treatment = context.GetTreatment("exp_test_experiment");
@@ -660,6 +672,7 @@ public class IndexModel : PageModel
         var config = new ContextConfig()
             .SetUnit("session_id", sessionId);
 
+        // `await using` throws if the final publish fails; see the Minimal APIs example to catch it.
         await using var context = (Context)await _absmartly.CreateContextAsync(config);
 
         Treatment = context.GetTreatment("exp_test_experiment");
@@ -709,6 +722,7 @@ app.Run();
         var config = new ContextConfig()
             .SetUnit("session_id", Guid.NewGuid().ToString());
 
+        // `await using` throws if the final publish fails; see the Minimal APIs example to catch it.
         await using var context = (Context)await Sdk.CreateContextAsync(config);
 
         treatment = context.GetTreatment("exp_test_experiment");

@@ -19,12 +19,6 @@ public class PublishEvent
     // 3.0), so the Collector re-resolves the same clusters. Not serialized; the values are untouched.
     internal bool SwitchbackWireAttributes { get; set; }
 
-    // Set by ABSmartlyService when a publish failed in a way a retry can fix: a transport error or
-    // timeout, or HTTP 408, 429 or 5xx. DefaultContextPublisher then raises the failure, so the
-    // context keeps the events queued. Not for an event that could not be serialized, or another
-    // 4xx, which would fail again.
-    internal bool RetryableFailure { get; set; }
-
     private string DebugView =>
         $"PublishEvent{{hashedUnits={Hashed}, units={Units.ToArrayString()}, publishedAt={PublishedAt}, exposures={Exposures.ToArrayString()}, goals={Goals.ToArrayString()}, attributes={Attributes.ToArrayString()}}}";
 
