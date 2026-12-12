@@ -1,0 +1,11 @@
+import java.text.*; import java.util.*; import java.nio.file.*;
+// Regenerates tests/ABSmartly.Sdk.Tests/Resources/jsonexpr/java-string-convert-vectors.tsv:
+//   java tools/StringConvertVectors.java tests/ABSmartly.Sdk.Tests/Resources/jsonexpr/java-string-convert-vectors.tsv
+// Writes Java ExprEvaluator.stringConvert outputs for doubles: hex bits TAB string.
+public class StringConvertVectors { public static void main(String[] a) throws Exception { DecimalFormat f=new DecimalFormat("#", new DecimalFormatSymbols(Locale.ROOT)); f.setMaximumFractionDigits(15); f.setMinimumFractionDigits(0); f.setMinimumIntegerDigits(1); f.setGroupingUsed(false);
+List<Double> xs=new ArrayList<>(Arrays.asList(1e-7,-1e-7,1.5e-10,100.1,12.3,93.0631,0.1+0.2,1.0/65536,0.9007199254740991,-0.9007199254740991,1e21,1e22,1e23,2e23,1.7976931348623157e308,4.9e-324,123.456789,-1e-20,0.0,-0.0,1e-16,5e-16,5e-15,1.0000000000000002,1.2345678901234567e19,2.675,1.005,5.55e-16,0.1234567890123455,0.1234567890123465,1e15+0.3,1.5e-15,2.5e-15,3.5e-15,1.000000000000001,1.0000000000000009,1e-15,123456789.123456789,9007199254740993.0,36028797018963970.0,9.223372036854776E18,1.8446744073709552E19,999999999999999.9,0.0000000000000005,0.0000000000000015,0.0000000000000025));
+Random r=new Random(42);
+for(int i=0;i<3000;i++){ double x; switch(i%6){case 0: x=r.nextDouble(); break; case 1: x=(r.nextDouble()-0.5)*Math.pow(10, r.nextInt(30)-15); break; case 2: x=Math.round(r.nextDouble()*1e6)/Math.pow(10,r.nextInt(18)); break; case 3: x=(Math.floor(r.nextDouble()*1e6)+0.5)/Math.pow(10,r.nextInt(16)); break; case 4: x=Math.floor(r.nextDouble()*Math.pow(2, 40+r.nextInt(40))); break; default: x=Double.longBitsToDouble(r.nextLong()&0x7fefffffffffffffL); if(Double.isNaN(x)||Double.isInfinite(x)) x=1;} if (r.nextBoolean()) x=-x; xs.add(x);}
+StringBuilder sb=new StringBuilder("# Java ExprEvaluator.stringConvert (DecimalFormat \"#\", at most 15 fraction digits, Locale.ROOT, no grouping) on OpenJDK "+System.getProperty("java.version")+", from tools/StringConvertVectors.java: a double's IEEE-754 bits (hex), a tab, the string.\n");
+for (double x: xs) sb.append(String.format("%016x", Double.doubleToRawLongBits(x))).append('\t').append(f.format(x)).append('\n');
+Files.writeString(Path.of(a[0]), sb.toString()); } }

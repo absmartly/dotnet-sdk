@@ -46,6 +46,9 @@
         <EmbeddedResource Include="Resources\publish_without_holdouts.golden"/>
         <None Remove="Resources\switchback_context.json"/>
         <EmbeddedResource Include="Resources\switchback_context.json"/>
+        <!-- Strings the Java SDK's ExprEvaluator.stringConvert gives; see ExprEvaluatorTests. -->
+        <None Remove="Resources\jsonexpr\java-string-convert-vectors.tsv"/>
+        <EmbeddedResource Include="Resources\jsonexpr\java-string-convert-vectors.tsv"/>
         <!-- Byte-identical copies of the platform's switchback fixtures; see SwitchbackFixtures.cs. -->
         <None Remove="Resources\switchback\golden-vectors.json"/>
         <EmbeddedResource Include="Resources\switchback\golden-vectors.json"/>
