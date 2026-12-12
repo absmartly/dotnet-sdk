@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Text;
 using ABSmartly.Models;
 using Microsoft.Extensions.Logging;
@@ -132,6 +132,92 @@ public class ABSmartlyServiceTests
         Mock.Get(_httpClient).Verify(x => x.GetAsync(uri), Times.Once);
         Mock.Get(_deserializer).Verify(x => x.Deserialize(It.IsAny<Stream>()), Times.Once);
         VerifyDefaultHeaders(Mock.Get(_httpClient));
+    }
+
+    // The context GET advertises gzip and br and decodes a body in either coding (or both, in the
+    // order Content-Encoding lists them) before the deserializer reads it; the PUT advertises nothing.
+    [TestCase("gzip")]
+    [TestCase("br")]
+    [TestCase("br, gzip")]
+    [TestCase("identity")]
+    [TestCase(null)]
+    public async Task TestGetContextData_DecodesTheContentEncoding(string? contentEncoding)
+    {
+        var uri = "https://localhost/v1/context?application=website&environment=dev";
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, new ABSmartly.Services.DefaultContextDataDeserializer(), _serializer);
+
+        var body = Encoding.UTF8.GetBytes("{\"experiments\":[{\"id\":7,\"name\":\"exp_compressed\"}]}");
+        var codings = contentEncoding?.Split(',').Select(c => c.Trim()).ToList() ?? new List<string>();
+        foreach (var coding in codings) body = Encode(body, coding);
+        Mock.Get(_httpClient).Setup(x => x.GetAsync(uri)).Returns(() =>
+        {
+            var content = new ByteArrayContent(body);
+            foreach (var coding in codings) content.Headers.ContentEncoding.Add(coding);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        });
+
+        var data = await service.FetchContextDataAsync();
+
+        data.Experiments.Should().ContainSingle().Which.Name.Should().Be("exp_compressed");
+        Mock.Get(_httpClient).Verify(x => x.AddHeader("Accept-Encoding", It.Is<string>(v => AdvertisesGzipAndBr(v))),
+            Times.Once);
+    }
+
+    // A coding the SDK cannot decode (here deflate, which it does not advertise) leaves the body as
+    // it was, so the deserializer reports it as before instead of reading a half-decoded body.
+    [Test]
+    public async Task TestGetContextData_UnknownCodingLeavesTheBodyUnchanged()
+    {
+        var uri = "https://localhost/v1/context?application=website&environment=dev";
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, _deserializer, _serializer);
+        var body = Encode(Encoding.UTF8.GetBytes("{}"), "gzip");
+        Mock.Get(_httpClient).Setup(x => x.GetAsync(uri)).Returns(() =>
+        {
+            var content = new ByteArrayContent(body);
+            content.Headers.ContentEncoding.Add("deflate");
+            content.Headers.ContentEncoding.Add("gzip");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        });
+        byte[]? read = null;
+        Mock.Get(_deserializer).Setup(x => x.Deserialize(It.IsAny<Stream>()))
+            .Callback<Stream>(s => { using var copy = new MemoryStream(); s.CopyTo(copy); read = copy.ToArray(); })
+            .Returns(new ContextData());
+
+        await service.FetchContextDataAsync();
+
+        read.Should().Equal(body);
+    }
+
+    [Test]
+    public async Task TestPublish_DoesNotAdvertiseCompression()
+    {
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, _deserializer, _serializer);
+        Mock.Get(_serializer).Setup(x => x.Serialize(It.IsAny<PublishEvent>())).Returns(Array.Empty<byte>());
+        Mock.Get(_httpClient).Setup(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()))
+            .Returns(() => GetResponse(HttpStatusCode.OK, Array.Empty<byte>()));
+
+        (await service.PublishAsync(new PublishEvent())).Should().BeTrue();
+        Mock.Get(_httpClient).Verify(x => x.AddHeader("Accept-Encoding", It.IsAny<string>()), Times.Never);
+    }
+
+    private static bool AdvertisesGzipAndBr(string acceptEncoding)
+    {
+        var codings = acceptEncoding.Split(',').Select(c => c.Trim()).ToList();
+        return codings.Contains("gzip") && codings.Contains("br");
+    }
+
+    private static byte[] Encode(byte[] body, string coding)
+    {
+        if (coding == "identity") return body;
+        using var output = new MemoryStream();
+        using (Stream encoder = coding == "gzip"
+                   ? new System.IO.Compression.GZipStream(output, System.IO.Compression.CompressionLevel.Fastest, true)
+                   : new System.IO.Compression.BrotliStream(output, System.IO.Compression.CompressionLevel.Fastest, true))
+            encoder.Write(body, 0, body.Length);
+        return output.ToArray();
     }
 
     [Test]

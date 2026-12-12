@@ -2,7 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -37,6 +39,10 @@ public class HermeticHttpServerTests
 
     private readonly ConcurrentQueue<RecordedRequest> _requests = new();
     private string _contextBody = "{\"experiments\":[]}";
+    // The Content-Encoding the GET /context body is served with (null: none), each GET in turn;
+    // the last one stays.
+    private readonly ConcurrentQueue<string?> _getEncodings = new();
+    private string? _getEncoding;
     // HTTP status for each PUT in turn; 200 once it runs out.
     private readonly ConcurrentQueue<int> _putStatuses = new();
 
@@ -46,6 +52,8 @@ public class HermeticHttpServerTests
         _requests.Clear();
         while (_putStatuses.TryDequeue(out _)) { }
         _contextBody = "{\"experiments\":[]}";
+        while (_getEncodings.TryDequeue(out _)) { }
+        _getEncoding = null;
         var port = GetFreePort();
         _baseUrl = $"http://127.0.0.1:{port}";
 
@@ -146,6 +154,112 @@ public class HermeticHttpServerTests
         get.Headers.Should().ContainKey("X-Agent").WhoseValue.Should()
             .MatchRegex(@"^absmartly-[a-z0-9]+-sdk/[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]*)?$");
     }
+
+    // Cross-SDK scenarios 272 and 274: the SDK's own context GET advertises gzip and br, on create and
+    // on refresh, and decodes the body the server then sends in either coding, with the HTTP client
+    // AddABsmartly registers and with a plain one that decompresses nothing (as a custom
+    // IABsmartlyHttpClient may be).
+    [TestCase("gzip", true)]
+    [TestCase("br", true)]
+    [TestCase("gzip", false)]
+    [TestCase("br", false)]
+    public async Task ContextFetch_AdvertisesAndDecodesCompressedBodies(string coding, bool registeredClient)
+    {
+        _contextBody = ContextWithFullOnVariant(1);
+        _getEncoding = coding;
+        var sdk = registeredClient ? BuildRegisteredSdk() : BuildSdk();
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
+        config.SetUnit("session_id", "compressed-unit");
+
+        var context = await sdk.CreateContextAsync(config);
+        context.IsReady().Should().BeTrue();
+        context.IsFailed().Should().BeFalse();
+        context.GetTreatment("exp_test_ab").Should().Be(1, "the created data is the decoded body");
+
+        _contextBody = ContextWithFullOnVariant(2);
+        await context.RefreshAsync();
+        context.GetTreatment("exp_test_ab").Should().Be(2, "the refreshed data is the decoded body");
+
+        var gets = _requests.Where(r => r.Method == "GET").ToList();
+        gets.Should().HaveCount(2);
+        foreach (var get in gets)
+        {
+            get.Headers.Should().ContainKey("Accept-Encoding");
+            var accepted = get.Headers["Accept-Encoding"].Split(',').Select(c => c.Trim().Split(';')[0]).ToList();
+            accepted.Should().Contain("gzip").And.Contain("br");
+        }
+    }
+
+    // A caller's HTTP client whose handler decompresses by itself removes the coding it decoded from
+    // Content-Encoding, so the SDK does not decode the body a second time.
+    [TestCase("gzip")]
+    [TestCase("br")]
+    public async Task ContextFetch_WorksWithAHandlerThatDecompresses(string coding)
+    {
+        _contextBody = ContextWithFullOnVariant(1);
+        _getEncoding = coding;
+        var services = new ServiceCollection();
+        services.AddHttpClient(ABsmartly.Sdk.HttpClientName)
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All });
+        services.AddTransient<IABsmartlyHttpClientFactory, ABsmartlyHttpClientFactory>();
+        var sdk = new ABsmartly.Sdk(services.BuildServiceProvider().GetRequiredService<IABsmartlyHttpClientFactory>(),
+            new ABSmartlyServiceConfiguration
+            {
+                Endpoint = _baseUrl, ApiKey = ApiKey, Application = Application, Environment = Environment
+            });
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
+        config.SetUnit("session_id", "handler-unit");
+
+        var context = await sdk.CreateContextAsync(config);
+        context.IsFailed().Should().BeFalse();
+        context.GetTreatment("exp_test_ab").Should().Be(1);
+    }
+
+    // A body without Content-Encoding is read as before, and so is a refresh that switches between
+    // compressed and plain bodies.
+    [Test]
+    public async Task ContextFetch_ReadsPlainAndCompressedBodiesInTurn()
+    {
+        _contextBody = ContextWithFullOnVariant(1);
+        _getEncodings.Enqueue(null);
+        _getEncodings.Enqueue("gzip");
+        _getEncodings.Enqueue(null);
+        var sdk = BuildSdk();
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
+        config.SetUnit("session_id", "plain-unit");
+
+        var context = await sdk.CreateContextAsync(config);
+        context.GetTreatment("exp_test_ab").Should().Be(1);
+        _contextBody = ContextWithFullOnVariant(2);
+        await context.RefreshAsync();
+        context.GetTreatment("exp_test_ab").Should().Be(2);
+        _contextBody = ContextWithFullOnVariant(1);
+        await context.RefreshAsync();
+        context.GetTreatment("exp_test_ab").Should().Be(1);
+        context.IsFailed().Should().BeFalse();
+    }
+
+    // The publish PUT is unchanged: no Accept-Encoding is added to it.
+    [Test]
+    public async Task Publish_DoesNotAdvertiseCompression()
+    {
+        var sdk = BuildSdk();
+        var config = new ContextConfig();
+        config.SetUnit("session_id", "put-unit");
+        var context = await sdk.CreateContextAsync(config);
+        context.Track("purchase", null!);
+        await context.PublishAsync();
+
+        WaitForRequest(r => r.Method == "PUT")!.Headers.Should().NotContainKey("Accept-Encoding");
+    }
+
+    private static string ContextWithFullOnVariant(int variant) =>
+        "{\"experiments\":[{\"id\":1,\"name\":\"exp_test_ab\",\"iteration\":1,\"unitType\":\"session_id\"," +
+        "\"seedHi\":3603515,\"seedLo\":233373850,\"split\":[0.34,0.33,0.33],\"trafficSeedHi\":449867249," +
+        "\"trafficSeedLo\":455443629,\"trafficSplit\":[0,1],\"fullOnVariant\":" + variant + "," +
+        "\"applications\":[{\"name\":\"website\"}],\"variants\":[{\"name\":\"A\",\"config\":null}," +
+        "{\"name\":\"B\",\"config\":null},{\"name\":\"C\",\"config\":null}],\"audience\":\"\"," +
+        "\"audienceStrict\":false}]}";
 
     // The collector binds X-Application-Version as a Long: a dotted version would make it reject
     // both the context fetch and the publish with HTTP 400, so the SDK sends "0" instead.
@@ -476,6 +590,21 @@ public class HermeticHttpServerTests
     // System.Net.Http.HttpClient performs the requests.
     private ABsmartly.Sdk BuildSdk(string? applicationVersion = null) => BuildSdk(applicationVersion, out _);
 
+    // The SDK as AddABsmartly registers it, with its own HTTP handler.
+    private ABsmartly.Sdk BuildRegisteredSdk()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddABsmartly(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Endpoint"] = _baseUrl,
+            ["ApiKey"] = ApiKey,
+            ["Application"] = Application,
+            ["Environment"] = Environment
+        }).Build(), HttpClientConfig.CreateDefault());
+        return services.BuildServiceProvider().GetRequiredService<ABsmartly.Sdk>();
+    }
+
     private ABsmartly.Sdk BuildSdk(string? applicationVersion, out ABSmartlyServiceConfiguration serviceConfig, string apiKey = ApiKey)
     {
         var services = new ServiceCollection();
@@ -541,7 +670,15 @@ public class HermeticHttpServerTests
 
             byte[] payload;
             if (req.HttpMethod == "GET")
+            {
                 payload = Encoding.UTF8.GetBytes(_contextBody);
+                if (_getEncodings.TryDequeue(out var next)) _getEncoding = next;
+                if (_getEncoding != null)
+                {
+                    payload = Compress(payload, _getEncoding);
+                    ctx.Response.AddHeader("Content-Encoding", _getEncoding);
+                }
+            }
             else
                 payload = Encoding.UTF8.GetBytes("{}");
 
@@ -551,6 +688,19 @@ public class HermeticHttpServerTests
             await ctx.Response.OutputStream.WriteAsync(payload, 0, payload.Length);
             ctx.Response.Close();
         }
+    }
+
+    private static byte[] Compress(byte[] body, string coding)
+    {
+        using var output = new MemoryStream();
+        using (Stream encoder = coding switch
+               {
+                   "gzip" => new GZipStream(output, CompressionLevel.Fastest, true),
+                   "br" => new BrotliStream(output, CompressionLevel.Fastest, true),
+                   _ => throw new ArgumentException(coding)
+               })
+            encoder.Write(body, 0, body.Length);
+        return output.ToArray();
     }
 
     private RecordedRequest? WaitForRequest(Func<RecordedRequest, bool> predicate)
