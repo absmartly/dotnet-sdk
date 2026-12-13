@@ -211,7 +211,11 @@ public class ABSmartlyServiceTests
 
     private static bool AdvertisesGzipAndBr(string acceptEncoding)
     {
-        var codings = acceptEncoding.Split(',').Select(c => c.Trim()).ToList();
+        var codings = acceptEncoding.Split(',')
+            .Select(c => System.Net.Http.Headers.StringWithQualityHeaderValue.Parse(c.Trim()))
+            .Where(c => (c.Quality ?? 1) > 0)
+            .Select(c => c.Value)
+            .ToList();
         return codings.Contains("gzip") && codings.Contains("br");
     }
 

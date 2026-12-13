@@ -130,7 +130,8 @@ public class ABSmartlyService : IABSmartlyServiceClient
             response.EnsureSuccessStatusCode();
 
             var responseStream = await response.Content.ReadAsStreamAsync().ConfigureUnboundContinuation();
-            using var decodedStream = ContentDecoding.Decode(responseStream, response.Content.Headers.ContentEncoding);
+            var decodedStream = ContentDecoding.Decode(responseStream, response.Content.Headers.ContentEncoding);
+            using var decoder = ReferenceEquals(decodedStream, responseStream) ? null : decodedStream;
             var result = _dataDeserializer.Deserialize(decodedStream);
 
             if (result == null)

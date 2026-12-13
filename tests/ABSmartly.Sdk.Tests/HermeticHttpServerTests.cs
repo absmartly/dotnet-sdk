@@ -39,8 +39,7 @@ public class HermeticHttpServerTests
 
     private readonly ConcurrentQueue<RecordedRequest> _requests = new();
     private string _contextBody = "{\"experiments\":[]}";
-    // The Content-Encoding the GET /context body is served with (null: none), each GET in turn;
-    // the last one stays.
+    // Content-Encoding of each GET /context body in turn (null: none); the last one stays.
     private readonly ConcurrentQueue<string?> _getEncodings = new();
     private string? _getEncoding;
     // HTTP status for each PUT in turn; 200 once it runs out.
@@ -185,8 +184,7 @@ public class HermeticHttpServerTests
         foreach (var get in gets)
         {
             get.Headers.Should().ContainKey("Accept-Encoding");
-            var accepted = get.Headers["Accept-Encoding"].Split(',').Select(c => c.Trim().Split(';')[0]).ToList();
-            accepted.Should().Contain("gzip").And.Contain("br");
+            AcceptableCodings(get.Headers["Accept-Encoding"]).Should().Contain("gzip").And.Contain("br");
         }
     }
 
@@ -239,8 +237,6 @@ public class HermeticHttpServerTests
         context.IsFailed().Should().BeFalse();
     }
 
-    // The publish PUT is unchanged: no Accept-Encoding is added to it, with a plain client or the one
-    // AddABsmartly registers.
     [TestCase(false)]
     [TestCase(true)]
     public async Task Publish_DoesNotAdvertiseCompression(bool registeredClient)
@@ -253,6 +249,22 @@ public class HermeticHttpServerTests
         await context.PublishAsync();
 
         WaitForRequest(r => r.Method == "PUT")!.Headers.Should().NotContainKey("Accept-Encoding");
+    }
+
+    // The codings an Accept-Encoding value accepts: listed with a quality above 0 (none means 1).
+    private static List<string> AcceptableCodings(string acceptEncoding) =>
+        acceptEncoding.Split(',')
+            .Select(c => System.Net.Http.Headers.StringWithQualityHeaderValue.Parse(c.Trim()))
+            .Where(c => (c.Quality ?? 1) > 0)
+            .Select(c => c.Value.ToLowerInvariant())
+            .ToList();
+
+    [TestCase("gzip, br", "gzip,br")]
+    [TestCase("gzip;q=0, br;q=0", "")]
+    [TestCase("GZIP;q=0.5, br;q=0, identity", "gzip,identity")]
+    public void AcceptableCodingsDropsRefusedCodings(string acceptEncoding, string expected)
+    {
+        string.Join(",", AcceptableCodings(acceptEncoding)).Should().Be(expected);
     }
 
     private static string ContextWithFullOnVariant(int variant) =>

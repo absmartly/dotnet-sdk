@@ -24,7 +24,7 @@ public class AudienceMatcherTests
         _matcher.Evaluate(@"{""filter"": ""a""}", null).Should().BeNull();
     }
 
-    // Cross-SDK scenario 332: a numeric attribute 1e-7 matches semver_eq "0.0000001" and is not greater.
+    // Cross-SDK scenario 332.
     [Test]
     public void SemverOperatorsCompareANumericAttributeInPlainNotation()
     {
