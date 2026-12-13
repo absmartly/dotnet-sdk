@@ -180,6 +180,22 @@ public class ABSmartlyServiceTests
         (await DeserializedBytes(codings.Aggregate(plain, Encode), codings)).Should().Equal(plain);
     }
 
+    // The decoded body is the SDK's own stream, so the fetch disposes it once the deserializer returns.
+    [Test]
+    public async Task TestGetContextData_DisposesTheDecodedBody()
+    {
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, _deserializer, _serializer);
+        SetupGet(Encode(Encoding.UTF8.GetBytes("{}"), "gzip"), new List<string> { "gzip" });
+        Stream? received = null;
+        Mock.Get(_deserializer).Setup(x => x.Deserialize(It.IsAny<Stream>())).Callback<Stream>(s => received = s)
+            .Returns(new ContextData());
+
+        await service.FetchContextDataAsync();
+
+        received!.CanRead.Should().BeFalse();
+    }
+
     // A custom transport's body may only be readable asynchronously (Read throws).
     [TestCase(null)]
     [TestCase("gzip")]
