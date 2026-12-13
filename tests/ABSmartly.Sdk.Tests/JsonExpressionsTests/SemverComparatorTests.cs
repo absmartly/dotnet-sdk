@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using ABSmartly.JsonExpressions;
 
 namespace ABSmartly.Sdk.Tests.JsonExpressionsTests;

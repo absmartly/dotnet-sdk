@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Text;
 using ABSmartly.Models;
 using Microsoft.Extensions.Logging;
@@ -137,8 +137,12 @@ public class ABSmartlyServiceTests
     // The context GET advertises gzip and br and decodes a body in either coding (or both, in the
     // order Content-Encoding lists them) before the deserializer reads it; the PUT advertises nothing.
     [TestCase("gzip")]
+    [TestCase("x-gzip")]
+    [TestCase("GZIP")]
     [TestCase("br")]
+    [TestCase("BR")]
     [TestCase("br, gzip")]
+    [TestCase("identity, gzip")]
     [TestCase("identity")]
     [TestCase(null)]
     public async Task TestGetContextData_DecodesTheContentEncoding(string? contentEncoding)
@@ -213,7 +217,7 @@ public class ABSmartlyServiceTests
     {
         if (coding == "identity") return body;
         using var output = new MemoryStream();
-        using (Stream encoder = coding == "gzip"
+        using (Stream encoder = coding.ToLowerInvariant() is "gzip" or "x-gzip"
                    ? new System.IO.Compression.GZipStream(output, System.IO.Compression.CompressionLevel.Fastest, true)
                    : new System.IO.Compression.BrotliStream(output, System.IO.Compression.CompressionLevel.Fastest, true))
             encoder.Write(body, 0, body.Length);

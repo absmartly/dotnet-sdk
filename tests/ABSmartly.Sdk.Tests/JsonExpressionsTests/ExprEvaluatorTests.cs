@@ -177,6 +177,11 @@ public class ExprEvaluatorTests
         e.StringConvert(-1e-20).Should().Be("-0");
         e.StringConvert(-0.0).Should().Be("-0");
         e.StringConvert(0.1 + 0.2).Should().Be("0.3");
+        e.StringConvert(0.07).Should().Be("0.07");
+        // Exact binary ties at the 16th decimal round half-even, as Java's DecimalFormat (and here
+        // also JavaScript's toFixed): ...87|5 rounds up to the even 8, ...12|5 stays at the even 2.
+        e.StringConvert(3.0 / 65536).Should().Be("0.000045776367188");
+        e.StringConvert(5.0 / 65536).Should().Be("0.000076293945312");
         e.StringConvert(1.0000000000000002).Should().Be("1");
         e.StringConvert(100.1).Should().Be("100.1");
         e.StringConvert(12.3).Should().Be("12.3");
@@ -195,7 +200,10 @@ public class ExprEvaluatorTests
     // ExprEvaluator.stringConvert gives for it on OpenJDK 25: fixed cases, random fractions,
     // magnitudes from 1e-15 to 1e15, decimals with up to 18 places and random bit patterns
     // (subnormal and huge values included). Only 1e23 and 2e23 differ: Java's legacy conversion
-    // writes them from non-shortest digits (9.999999999999999E22), which this SDK does not copy.
+    // writes them from non-shortest digits (9.999999999999999E22), which this SDK does not copy. It
+    // does the same for some other integers of 2^63 and above (0x4413f5bfdee11780 is
+    // 92049063679667210000 in Java, 92049063679667200000 here); attribute values that large do
+    // not come from the platform.
     [Test]
     public void StringConvertMatchesTheJavaSdk()
     {

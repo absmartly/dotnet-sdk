@@ -239,11 +239,13 @@ public class HermeticHttpServerTests
         context.IsFailed().Should().BeFalse();
     }
 
-    // The publish PUT is unchanged: no Accept-Encoding is added to it.
-    [Test]
-    public async Task Publish_DoesNotAdvertiseCompression()
+    // The publish PUT is unchanged: no Accept-Encoding is added to it, with a plain client or the one
+    // AddABsmartly registers.
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Publish_DoesNotAdvertiseCompression(bool registeredClient)
     {
-        var sdk = BuildSdk();
+        var sdk = registeredClient ? BuildRegisteredSdk() : BuildSdk();
         var config = new ContextConfig();
         config.SetUnit("session_id", "put-unit");
         var context = await sdk.CreateContextAsync(config);
