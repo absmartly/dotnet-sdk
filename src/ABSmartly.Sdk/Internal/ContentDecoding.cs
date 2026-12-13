@@ -18,10 +18,8 @@ namespace ABSmartly.Internal;
 // run time and advertises gzip only where it is missing (.NET Framework).
 internal static class ContentDecoding
 {
-    // A decoder over a stream, which it leaves open when asked.
     private static readonly Func<Stream, bool, Stream> BrotliDecoder = CreateBrotliDecoder();
 
-    // Test hook: called with each decoder stream created.
     internal static Action<Stream> DecoderCreated;
 
     internal static readonly string AcceptEncoding = BrotliDecoder != null ? "gzip, br" : "gzip";

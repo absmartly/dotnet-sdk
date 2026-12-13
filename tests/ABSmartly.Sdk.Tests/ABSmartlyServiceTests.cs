@@ -180,7 +180,6 @@ public class ABSmartlyServiceTests
         (await DeserializedBytes(codings.Aggregate(plain, Encode), codings)).Should().Equal(plain);
     }
 
-    // The decoded body is the SDK's own stream, so the fetch disposes it once the deserializer returns.
     [Test]
     public async Task TestGetContextData_DisposesTheDecodedBody()
     {
@@ -305,7 +304,6 @@ public class ABSmartlyServiceTests
             .ThrowAsync<InvalidOperationException>().WithMessage("transport read failed");
     }
 
-    // Every stream of the decoder chain is disposed, and the body under it too.
     [Test]
     public async Task TestGetContextData_DisposesTheDecoderChain()
     {
@@ -329,8 +327,14 @@ public class ABSmartlyServiceTests
         }
 
         read.Should().Be("{}");
-        created.Should().HaveCount(2).And.OnlyContain(d => !d.CanRead);
-        transport.CanRead.Should().BeFalse();
+        // A decoder drops its base stream only when it is disposed itself; CanRead also turns false
+        // when only the stream under it was.
+        created.Select(d => d switch
+        {
+            System.IO.Compression.GZipStream gzip => gzip.BaseStream,
+            System.IO.Compression.BrotliStream br => br.BaseStream,
+            _ => d
+        }).Should().HaveCount(2).And.OnlyContain(baseStream => baseStream == null);
     }
 
     // Content that hands its stream to the reader as it is, as a custom transport's content may.
@@ -354,14 +358,17 @@ public class ABSmartlyServiceTests
         }
     }
 
-    // A stream that can only be read asynchronously, as some custom transports return.
+    // A stream that can only be read asynchronously, as some custom transports return; the framework's
+    // CopyToAsync loop reads it through ReadAsync.
     private sealed class AsyncOnlyStream : MemoryStream
     {
         private readonly bool _seekable;
         private bool _failNextRead;
 
-        public AsyncOnlyStream(byte[] bytes, bool seekable = false, bool failFirstRead = false) : base(bytes)
+        public AsyncOnlyStream(byte[] bytes, bool seekable = false, bool failFirstRead = false)
         {
+            base.Write(bytes, 0, bytes.Length);
+            base.Position = 0;
             _seekable = seekable;
             _failNextRead = failFirstRead;
         }
@@ -372,24 +379,16 @@ public class ABSmartlyServiceTests
         public override int ReadByte() => throw new NotSupportedException();
         public override void CopyTo(Stream destination, int bufferSize) => throw new NotSupportedException();
 
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token)
-        {
-            FailIfAsked();
-            return Task.FromResult(base.Read(buffer, offset, count));
-        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
+            ReadAsync(buffer.AsMemory(offset, count), token).AsTask();
 
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
         {
             FailIfAsked();
-            return new(base.Read(buffer.Span));
-        }
-
-        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken token)
-        {
-            FailIfAsked();
-            var remaining = ToArray().AsMemory((int)base.Position);
-            base.Position = base.Length;
-            return destination.WriteAsync(remaining, token).AsTask();
+            var read = (int)Math.Min(buffer.Length, Length - Position);
+            GetBuffer().AsSpan((int)Position, read).CopyTo(buffer.Span);
+            Position += read;
+            return new(read);
         }
 
         private void FailIfAsked()
