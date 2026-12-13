@@ -189,6 +189,10 @@ public class ExprEvaluatorTests
         e.StringConvert(1e21).Should().Be("1000000000000000000000");
         e.StringConvert(1.2345678901234567e19).Should().Be("12345678901234567000");
         e.StringConvert(double.NaN).Should().Be("NaN");
+        // The largest doubles, whose 15-digit candidate overflows, as Java's DecimalFormat writes them.
+        e.StringConvert(double.MaxValue).Should().Be("17976931348623157" + new string('0', 292));
+        e.StringConvert(-double.MaxValue).Should().Be("-17976931348623157" + new string('0', 292));
+        e.StringConvert(double.Epsilon).Should().Be("0");
         e.StringConvert(1.5f).Should().Be("1.5");
         e.StringConvert(2.5m).Should().Be("2.5");
         e.StringConvert(ulong.MaxValue).Should().Be("18446744073709551615");

@@ -129,7 +129,10 @@ internal static class NumberFormat
         for (var precision = 15; precision <= 17; precision++)
         {
             text = magnitude.ToString("E" + (precision - 1), CultureInfo.InvariantCulture);
-            if (double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture) == magnitude) break;
+            // A candidate that overflows (1.79769313486232E+308 for double.MaxValue) does not round-trip;
+            // .NET Framework's Parse throws on it, so TryParse.
+            if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) &&
+                parsed == magnitude) break;
         }
 #endif
 
