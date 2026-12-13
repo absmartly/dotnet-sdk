@@ -18,7 +18,8 @@ namespace ABSmartly.Internal;
 // run time and advertises gzip only where it is missing (.NET Framework).
 internal static class ContentDecoding
 {
-    private static readonly Func<Stream, Stream> BrotliDecoder = CreateBrotliDecoder();
+    // A decoder over a stream, which it leaves open when asked.
+    private static readonly Func<Stream, bool, Stream> BrotliDecoder = CreateBrotliDecoder();
 
     internal static readonly string AcceptEncoding = BrotliDecoder != null ? "gzip, br" : "gzip";
 
@@ -33,13 +34,13 @@ internal static class ContentDecoding
     {
         if (contentEncoding == null || contentEncoding.Count == 0) return body;
 
-        var decoders = new List<Func<Stream, Stream>>();
+        var decoders = new List<Func<Stream, bool, Stream>>();
         foreach (var value in contentEncoding)
         {
             var coding = value.Trim();
             if (coding.Equals("gzip", StringComparison.OrdinalIgnoreCase) ||
                 coding.Equals("x-gzip", StringComparison.OrdinalIgnoreCase))
-                decoders.Add(stream => new GZipStream(stream, CompressionMode.Decompress, true));
+                decoders.Add((stream, leaveOpen) => new GZipStream(stream, CompressionMode.Decompress, leaveOpen));
             else if (coding.Equals("br", StringComparison.OrdinalIgnoreCase) && BrotliDecoder != null)
                 decoders.Add(BrotliDecoder);
             else if (!coding.Equals("identity", StringComparison.OrdinalIgnoreCase))
@@ -48,10 +49,11 @@ internal static class ContentDecoding
 
         if (decoders.Count == 0) return body;
 
-        // A seekable body (an HttpClient that buffered the response) is decoded in place and rewound
-        // for the fallback; any other is buffered first.
-        var source = body;
-        if (!source.CanSeek)
+        // The whole body is read before decoding, so a transport failure is not taken for a decoder
+        // rejection, and a rejected body can be replayed to a deserializer that reads synchronously.
+        // A plain MemoryStream (HttpClient's buffered content) already is that.
+        var source = body as MemoryStream;
+        if (source == null || source.GetType() != typeof(MemoryStream))
         {
             source = new MemoryStream();
             await body.CopyToAsync(source).ConfigureUnboundContinuation();
@@ -59,15 +61,11 @@ internal static class ContentDecoding
         }
 
         var start = source.Position;
-        var decoderStreams = new List<Stream>();
+        Stream decoding = source;
         try
         {
-            var decoding = source;
-            for (var i = decoders.Count - 1; i >= 0; i--)
-            {
-                decoding = decoders[i](decoding);
-                decoderStreams.Add(decoding);
-            }
+            // Each decoder owns the one under it; the innermost leaves the source open for the fallback.
+            for (var i = decoders.Count - 1; i >= 0; i--) decoding = decoders[i](decoding, decoding == source);
 
             var decoded = new MemoryStream();
             await decoding.CopyToAsync(decoded).ConfigureUnboundContinuation();
@@ -82,22 +80,22 @@ internal static class ContentDecoding
         }
         finally
         {
-            // Each decoder leaves the stream under it open, so the source can be rewound.
-            for (var i = decoderStreams.Count - 1; i >= 0; i--) decoderStreams[i].Dispose();
+            if (decoding != source) decoding.Dispose();
         }
     }
 
-    private static Func<Stream, Stream> CreateBrotliDecoder()
+    private static Func<Stream, bool, Stream> CreateBrotliDecoder()
     {
 #if NETCOREAPP3_0_OR_GREATER
-        return stream => new BrotliStream(stream, CompressionMode.Decompress, true);
+        return (stream, leaveOpen) => new BrotliStream(stream, CompressionMode.Decompress, leaveOpen);
 #else
         try
         {
             var type = Type.GetType("System.IO.Compression.BrotliStream, System.IO.Compression.Brotli", false);
             var constructor = type?.GetConstructor(new[] { typeof(Stream), typeof(CompressionMode), typeof(bool) });
             if (constructor == null) return null;
-            return stream => (Stream)constructor.Invoke(new object[] { stream, CompressionMode.Decompress, true });
+            return (stream, leaveOpen) =>
+                (Stream)constructor.Invoke(new object[] { stream, CompressionMode.Decompress, leaveOpen });
         }
         catch (Exception)
         {

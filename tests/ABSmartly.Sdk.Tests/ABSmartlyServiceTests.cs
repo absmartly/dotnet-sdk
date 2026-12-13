@@ -244,8 +244,6 @@ public class ABSmartlyServiceTests
         (await service.FetchContextDataAsync()).Experiments.Should().ContainSingle().Which.Name.Should().Be("exp_plain");
     }
 
-    // The bytes the deserializer reads (it must get a seekable stream at position 0) for a GET body
-    // with these codings.
     private async Task<byte[]?> DeserializedBytes(byte[] body, List<string> codings,
         Func<Stream>? stream = null, bool seekable = true)
     {
@@ -281,27 +279,68 @@ public class ABSmartlyServiceTests
             });
     }
 
+    // A transport body that is seekable but only readable asynchronously, and whose first read can
+    // fail: the read failure fails the fetch (it is not taken for a decoder rejection), and a body the
+    // decoder rejects is replayed in a form the default, synchronous deserializer can read.
+    [TestCase("gzip")]
+    [TestCase("br")]
+    public async Task TestGetContextData_ASeekableTransportBodyIsBufferedFirst(string coding)
+    {
+        var json = Encoding.UTF8.GetBytes("{\"experiments\":[{\"id\":7,\"name\":\"exp_plain\"}]}");
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, new ABSmartly.Services.DefaultContextDataDeserializer(), _serializer);
+
+        SetupGet(json, new List<string> { coding }, () => new AsyncOnlyStream(json, seekable: true, failFirstRead: true));
+        await FluentActions.Awaiting(() => service.FetchContextDataAsync()).Should()
+            .ThrowAsync<InvalidOperationException>().WithMessage("transport read failed");
+
+        SetupGet(json, new List<string> { coding }, () => new AsyncOnlyStream(json, seekable: true));
+        (await service.FetchContextDataAsync()).Experiments.Should().ContainSingle().Which.Name.Should().Be("exp_plain");
+    }
+
     // A stream that can only be read asynchronously, as some custom transports return.
     private sealed class AsyncOnlyStream : MemoryStream
     {
-        public AsyncOnlyStream(byte[] bytes) : base(bytes) { }
-        public override bool CanSeek => false;
+        private readonly bool _seekable;
+        private bool _failNextRead;
+
+        public AsyncOnlyStream(byte[] bytes, bool seekable = false, bool failFirstRead = false) : base(bytes)
+        {
+            _seekable = seekable;
+            _failNextRead = failFirstRead;
+        }
+
+        public override bool CanSeek => _seekable;
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override int Read(Span<byte> buffer) => throw new NotSupportedException();
         public override int ReadByte() => throw new NotSupportedException();
         public override void CopyTo(Stream destination, int bufferSize) => throw new NotSupportedException();
 
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
-            Task.FromResult(base.Read(buffer, offset, count));
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token)
+        {
+            FailIfAsked();
+            return Task.FromResult(base.Read(buffer, offset, count));
+        }
 
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
-            new(base.Read(buffer.Span));
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            FailIfAsked();
+            return new(base.Read(buffer.Span));
+        }
 
         public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken token)
         {
+            FailIfAsked();
             var remaining = ToArray().AsMemory((int)base.Position);
             base.Position = base.Length;
             return destination.WriteAsync(remaining, token).AsTask();
+        }
+
+        private void FailIfAsked()
+        {
+            if (!_failNextRead) return;
+            _failNextRead = false;
+            throw new InvalidOperationException("transport read failed");
         }
     }
 
