@@ -134,8 +134,7 @@ public class ABSmartlyServiceTests
         VerifyDefaultHeaders(Mock.Get(_httpClient));
     }
 
-    // The context GET advertises gzip and br and decodes a body in either coding (or both, in the
-    // order Content-Encoding lists them) before the deserializer reads it; the PUT advertises nothing.
+    // Codings stacked in Content-Encoding are undone last first.
     [TestCase("gzip")]
     [TestCase("x-gzip")]
     [TestCase("GZIP")]
@@ -211,12 +210,16 @@ public class ABSmartlyServiceTests
 
     private static bool AdvertisesGzipAndBr(string acceptEncoding)
     {
-        var codings = acceptEncoding.Split(',')
-            .Select(c => System.Net.Http.Headers.StringWithQualityHeaderValue.Parse(c.Trim()))
-            .Where(c => (c.Quality ?? 1) > 0)
-            .Select(c => c.Value)
-            .ToList();
+        var codings = H.AcceptableCodings(acceptEncoding);
         return codings.Contains("gzip") && codings.Contains("br");
+    }
+
+    [TestCase("gzip, br", "gzip,br")]
+    [TestCase("gzip;q=0, br;q=0", "")]
+    [TestCase("GZIP;q=0.5, br;q=0, identity", "gzip,identity")]
+    public void AcceptableCodingsDropsRefusedCodings(string acceptEncoding, string expected)
+    {
+        string.Join(",", H.AcceptableCodings(acceptEncoding)).Should().Be(expected);
     }
 
     private static byte[] Encode(byte[] body, string coding)

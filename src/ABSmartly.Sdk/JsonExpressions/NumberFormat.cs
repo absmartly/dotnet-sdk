@@ -120,27 +120,16 @@ internal static class NumberFormat
         pointPosition = exponent + 1;
     }
 
-    // Sign of (binary value - digits * 10^-16), computed exactly.
+    // Sign of (binary value - digits * 10^-16), computed exactly. The digits (at most 17, the last a 5
+    // at the 16th decimal) put the value between 5e-16 and 10, so the double is normal and its
+    // mantissa * 2^(exponentBits - 1075) has a negative exponent.
     private static int CompareExact(double magnitude, string digits)
     {
         var bits = BitConverter.DoubleToInt64Bits(magnitude);
         var exponentBits = (int)((bits >> 52) & 0x7FF);
-        var mantissa = bits & 0xFFFFFFFFFFFFFL;
-        int binaryExponent;
-        if (exponentBits == 0)
-        {
-            binaryExponent = -1074;
-        }
-        else
-        {
-            mantissa |= 1L << 52;
-            binaryExponent = exponentBits - 1075;
-        }
-
+        var mantissa = (bits & 0xFFFFFFFFFFFFFL) | (1L << 52);
         var binary = new BigInteger(mantissa) * BigInteger.Pow(10, MaxFractionDigits + 1);
-        var decimalValue = BigInteger.Parse(digits, CultureInfo.InvariantCulture);
-        if (binaryExponent >= 0) binary <<= binaryExponent;
-        else decimalValue <<= -binaryExponent;
+        var decimalValue = BigInteger.Parse(digits, CultureInfo.InvariantCulture) << (1075 - exponentBits);
 
         return binary.CompareTo(decimalValue);
     }

@@ -39,7 +39,6 @@ public class HermeticHttpServerTests
 
     private readonly ConcurrentQueue<RecordedRequest> _requests = new();
     private string _contextBody = "{\"experiments\":[]}";
-    // Content-Encoding of each GET /context body in turn (null: none); the last one stays.
     private readonly ConcurrentQueue<string?> _getEncodings = new();
     private string? _getEncoding;
     // HTTP status for each PUT in turn; 200 once it runs out.
@@ -184,7 +183,7 @@ public class HermeticHttpServerTests
         foreach (var get in gets)
         {
             get.Headers.Should().ContainKey("Accept-Encoding");
-            AcceptableCodings(get.Headers["Accept-Encoding"]).Should().Contain("gzip").And.Contain("br");
+            H.AcceptableCodings(get.Headers["Accept-Encoding"]).Should().Contain("gzip").And.Contain("br");
         }
     }
 
@@ -213,8 +212,6 @@ public class HermeticHttpServerTests
         context.GetTreatment("exp_test_ab").Should().Be(1);
     }
 
-    // A body without Content-Encoding is read as before, and so is a refresh that switches between
-    // compressed and plain bodies.
     [Test]
     public async Task ContextFetch_ReadsPlainAndCompressedBodiesInTurn()
     {
@@ -249,22 +246,6 @@ public class HermeticHttpServerTests
         await context.PublishAsync();
 
         WaitForRequest(r => r.Method == "PUT")!.Headers.Should().NotContainKey("Accept-Encoding");
-    }
-
-    // The codings an Accept-Encoding value accepts: listed with a quality above 0 (none means 1).
-    private static List<string> AcceptableCodings(string acceptEncoding) =>
-        acceptEncoding.Split(',')
-            .Select(c => System.Net.Http.Headers.StringWithQualityHeaderValue.Parse(c.Trim()))
-            .Where(c => (c.Quality ?? 1) > 0)
-            .Select(c => c.Value.ToLowerInvariant())
-            .ToList();
-
-    [TestCase("gzip, br", "gzip,br")]
-    [TestCase("gzip;q=0, br;q=0", "")]
-    [TestCase("GZIP;q=0.5, br;q=0, identity", "gzip,identity")]
-    public void AcceptableCodingsDropsRefusedCodings(string acceptEncoding, string expected)
-    {
-        string.Join(",", AcceptableCodings(acceptEncoding)).Should().Be(expected);
     }
 
     private static string ContextWithFullOnVariant(int variant) =>
@@ -604,7 +585,6 @@ public class HermeticHttpServerTests
     // System.Net.Http.HttpClient performs the requests.
     private ABsmartly.Sdk BuildSdk(string? applicationVersion = null) => BuildSdk(applicationVersion, out _);
 
-    // The SDK as AddABsmartly registers it, with its own HTTP handler.
     private ABsmartly.Sdk BuildRegisteredSdk()
     {
         var services = new ServiceCollection();
