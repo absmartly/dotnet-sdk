@@ -168,70 +168,130 @@ public class ABSmartlyServiceTests
             Times.Once);
     }
 
-    // A coding the SDK cannot decode (here deflate, which it does not advertise), wherever it is in
-    // the list, leaves the body as it was, so the deserializer reports it as before instead of
-    // reading a half-decoded body.
-    // A custom deserializer gets a seekable decoded body, as the buffered body it got before.
     [TestCase(null)]
     [TestCase("gzip")]
     [TestCase("br")]
     [TestCase("br, gzip")]
     public async Task TestGetContextData_DeserializerGetsASeekableBody(string? contentEncoding)
     {
-        var uri = "https://localhost/v1/context?application=website&environment=dev";
-        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
-            _httpClientFactory, _deserializer, _serializer);
         var plain = Encoding.UTF8.GetBytes("{\"experiments\":[]}");
         var codings = contentEncoding?.Split(',').Select(c => c.Trim()).ToList() ?? new List<string>();
+
+        (await DeserializedBytes(codings.Aggregate(plain, Encode), codings)).Should().Equal(plain);
+    }
+
+    // A custom transport's body may only be readable asynchronously (Read throws).
+    [TestCase(null)]
+    [TestCase("gzip")]
+    [TestCase("br")]
+    public async Task TestGetContextData_ReadsAnAsyncOnlyBody(string? coding)
+    {
+        var plain = Encoding.UTF8.GetBytes("{\"experiments\":[]}");
+        var codings = coding == null ? new List<string>() : new List<string> { coding };
         var body = codings.Aggregate(plain, Encode);
-        Mock.Get(_httpClient).Setup(x => x.GetAsync(uri)).Returns(() =>
+
+        (await DeserializedBytes(body, codings, () => new AsyncOnlyStream(body), seekable: coding != null))
+            .Should().Equal(plain);
+    }
+
+    // A body the platform decoder rejects (bad gzip CRC, invalid br) reaches the deserializer with the
+    // bytes it arrived with, as it did before the SDK asked for compression.
+    [TestCase("gzip")]
+    [TestCase("br")]
+    public async Task TestGetContextData_ARejectedBodyReachesTheDeserializerAsItArrived(string coding)
+    {
+        byte[] body;
+        if (coding == "gzip")
         {
-            var content = new ByteArrayContent(body);
-            foreach (var coding in codings) content.Headers.ContentEncoding.Add(coding);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
-        });
+            body = Encode(Encoding.UTF8.GetBytes("{\"experiments\":[]}"), "gzip");
+            body[body.Length - 6] ^= 0xff;
+        }
+        else
+        {
+            body = new byte[] { 0xff, 0xfe, 0x01, 0x02, 0x03 };
+        }
+
+        (await DeserializedBytes(body, new List<string> { coding })).Should().Equal(body);
+    }
+
+    // A body that is not compressed although Content-Encoding says so (a transport that decompressed
+    // it and kept the header) is rejected by the decoder and so still loads.
+    [TestCase("gzip")]
+    [TestCase("br")]
+    public async Task TestGetContextData_AnAlreadyDecodedBodyLoads(string coding)
+    {
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, new ABSmartly.Services.DefaultContextDataDeserializer(), _serializer);
+        SetupGet(Encoding.UTF8.GetBytes("{\"experiments\":[{\"id\":7,\"name\":\"exp_plain\"}]}"),
+            new List<string> { coding });
+
+        (await service.FetchContextDataAsync()).Experiments.Should().ContainSingle().Which.Name.Should().Be("exp_plain");
+    }
+
+    // The bytes the deserializer reads (it must get a seekable stream at position 0) for a GET body
+    // with these codings.
+    private async Task<byte[]?> DeserializedBytes(byte[] body, List<string> codings,
+        Func<Stream>? stream = null, bool seekable = true)
+    {
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, _deserializer, _serializer);
+        SetupGet(body, codings, stream);
         byte[]? read = null;
         Mock.Get(_deserializer).Setup(x => x.Deserialize(It.IsAny<Stream>())).Callback<Stream>(s =>
         {
-            s.CanSeek.Should().BeTrue();
-            read = new byte[s.Length];
-            s.Read(read, 0, read.Length);
-            s.Seek(0, SeekOrigin.Begin);
+            if (seekable)
+            {
+                s.CanSeek.Should().BeTrue();
+                s.Position.Should().Be(0);
+            }
+
+            using var copy = new MemoryStream();
+            s.CopyToAsync(copy).GetAwaiter().GetResult();
+            read = copy.ToArray();
         }).Returns(new ContextData());
 
         await service.FetchContextDataAsync();
-
-        read.Should().Equal(plain);
+        return read;
     }
 
-    // A body that does not decode as its Content-Encoding says (corrupt, or already decoded by a
-    // handler that kept the header) reaches the deserializer as it arrived, as before the SDK asked
-    // for compression: an already-decoded body still loads, a corrupt one fails as malformed data.
-    [TestCase("gzip", true)]
-    [TestCase("br", true)]
-    [TestCase("gzip", false)]
-    [TestCase("br", false)]
-    public async Task TestGetContextData_ABodyThatDoesNotDecodeIsReadAsItArrived(string coding, bool alreadyDecoded)
+    private void SetupGet(byte[] body, List<string> codings, Func<Stream>? stream = null)
     {
-        var uri = "https://localhost/v1/context?application=website&environment=dev";
-        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
-            _httpClientFactory, new ABSmartly.Services.DefaultContextDataDeserializer(), _serializer);
-        var json = Encoding.UTF8.GetBytes("{\"experiments\":[{\"id\":7,\"name\":\"exp_plain\"}]}");
-        var body = alreadyDecoded ? json : Encode(json, coding).Take(8).ToArray();
-        Mock.Get(_httpClient).Setup(x => x.GetAsync(uri)).Returns(() =>
-        {
-            var content = new ByteArrayContent(body);
-            content.Headers.ContentEncoding.Add(coding);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
-        });
-
-        if (alreadyDecoded)
-            (await service.FetchContextDataAsync()).Experiments.Should().ContainSingle().Which.Name.Should().Be("exp_plain");
-        else
-            await FluentActions.Awaiting(() => service.FetchContextDataAsync()).Should()
-                .ThrowAsync<InvalidOperationException>().WithMessage("Context data deserializer returned null*");
+        Mock.Get(_httpClient).Setup(x => x.GetAsync("https://localhost/v1/context?application=website&environment=dev"))
+            .Returns(() =>
+            {
+                HttpContent content = stream == null ? new ByteArrayContent(body) : new StreamContent(stream());
+                foreach (var coding in codings) content.Headers.ContentEncoding.Add(coding);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            });
     }
 
+    // A stream that can only be read asynchronously, as some custom transports return.
+    private sealed class AsyncOnlyStream : MemoryStream
+    {
+        public AsyncOnlyStream(byte[] bytes) : base(bytes) { }
+        public override bool CanSeek => false;
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(Span<byte> buffer) => throw new NotSupportedException();
+        public override int ReadByte() => throw new NotSupportedException();
+        public override void CopyTo(Stream destination, int bufferSize) => throw new NotSupportedException();
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
+            Task.FromResult(base.Read(buffer, offset, count));
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
+            new(base.Read(buffer.Span));
+
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken token)
+        {
+            var remaining = ToArray().AsMemory((int)base.Position);
+            base.Position = base.Length;
+            return destination.WriteAsync(remaining, token).AsTask();
+        }
+    }
+
+    // A coding the SDK cannot decode (here deflate, which it does not advertise), wherever it is in
+    // the list, leaves the body as it was, so the deserializer reports it as before instead of
+    // reading a half-decoded body.
     [TestCase("deflate", "gzip")]
     [TestCase("gzip", "deflate")]
     public async Task TestGetContextData_UnknownCodingLeavesTheBodyUnchanged(string first, string second)
