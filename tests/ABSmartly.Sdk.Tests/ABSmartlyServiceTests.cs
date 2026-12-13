@@ -268,12 +268,13 @@ public class ABSmartlyServiceTests
         return read;
     }
 
-    private void SetupGet(byte[] body, List<string> codings, Func<Stream>? stream = null)
+    private void SetupGet(byte[] body, List<string> codings, Func<Stream>? stream = null, bool direct = false)
     {
         Mock.Get(_httpClient).Setup(x => x.GetAsync("https://localhost/v1/context?application=website&environment=dev"))
             .Returns(() =>
             {
-                HttpContent content = stream == null ? new ByteArrayContent(body) : new StreamContent(stream());
+                HttpContent content = stream == null ? new ByteArrayContent(body)
+                    : direct ? new DirectStreamContent(stream()) : new StreamContent(stream());
                 foreach (var coding in codings) content.Headers.ContentEncoding.Add(coding);
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
             });
@@ -296,6 +297,61 @@ public class ABSmartlyServiceTests
 
         SetupGet(json, new List<string> { coding }, () => new AsyncOnlyStream(json, seekable: true));
         (await service.FetchContextDataAsync()).Experiments.Should().ContainSingle().Which.Name.Should().Be("exp_plain");
+
+        // The same when the content hands the stream over as it is (a MemoryStream subclass).
+        SetupGet(json, new List<string> { coding }, () => new AsyncOnlyStream(json, seekable: true, failFirstRead: true),
+            direct: true);
+        await FluentActions.Awaiting(() => service.FetchContextDataAsync()).Should()
+            .ThrowAsync<InvalidOperationException>().WithMessage("transport read failed");
+    }
+
+    // Every stream of the decoder chain is disposed, and the body under it too.
+    [Test]
+    public async Task TestGetContextData_DisposesTheDecoderChain()
+    {
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, _deserializer, _serializer);
+        var body = new[] { "gzip", "br" }.Aggregate(Encoding.UTF8.GetBytes("{}"), Encode);
+        var transport = new AsyncOnlyStream(body);
+        SetupGet(body, new List<string> { "gzip", "br" }, () => transport, direct: true);
+        string? read = null;
+        Mock.Get(_deserializer).Setup(x => x.Deserialize(It.IsAny<Stream>()))
+            .Callback<Stream>(s => read = new StreamReader(s).ReadToEnd()).Returns(new ContextData());
+        var created = new List<Stream>();
+        ABSmartly.Internal.ContentDecoding.DecoderCreated = created.Add;
+        try
+        {
+            await service.FetchContextDataAsync();
+        }
+        finally
+        {
+            ABSmartly.Internal.ContentDecoding.DecoderCreated = null;
+        }
+
+        read.Should().Be("{}");
+        created.Should().HaveCount(2).And.OnlyContain(d => !d.CanRead);
+        transport.CanRead.Should().BeFalse();
+    }
+
+    // Content that hands its stream to the reader as it is, as a custom transport's content may.
+    private sealed class DirectStreamContent : HttpContent
+    {
+        private readonly Stream _stream;
+        public DirectStreamContent(Stream stream) => _stream = stream;
+        protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult(_stream);
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => _stream.CopyToAsync(stream);
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _stream.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     // A stream that can only be read asynchronously, as some custom transports return.

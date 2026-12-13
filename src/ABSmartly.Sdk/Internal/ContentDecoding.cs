@@ -21,6 +21,9 @@ internal static class ContentDecoding
     // A decoder over a stream, which it leaves open when asked.
     private static readonly Func<Stream, bool, Stream> BrotliDecoder = CreateBrotliDecoder();
 
+    // Test hook: called with each decoder stream created.
+    internal static Action<Stream> DecoderCreated;
+
     internal static readonly string AcceptEncoding = BrotliDecoder != null ? "gzip, br" : "gzip";
 
     // The body with every coding of Content-Encoding (applied in the order listed) undone, last
@@ -65,7 +68,11 @@ internal static class ContentDecoding
         try
         {
             // Each decoder owns the one under it; the innermost leaves the source open for the fallback.
-            for (var i = decoders.Count - 1; i >= 0; i--) decoding = decoders[i](decoding, decoding == source);
+            for (var i = decoders.Count - 1; i >= 0; i--)
+            {
+                decoding = decoders[i](decoding, decoding == source);
+                DecoderCreated?.Invoke(decoding);
+            }
 
             var decoded = new MemoryStream();
             await decoding.CopyToAsync(decoded).ConfigureUnboundContinuation();
