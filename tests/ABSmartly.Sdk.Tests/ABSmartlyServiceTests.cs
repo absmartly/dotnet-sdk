@@ -168,10 +168,12 @@ public class ABSmartlyServiceTests
             Times.Once);
     }
 
-    // A coding the SDK cannot decode (here deflate, which it does not advertise) leaves the body as
-    // it was, so the deserializer reports it as before instead of reading a half-decoded body.
-    [Test]
-    public async Task TestGetContextData_UnknownCodingLeavesTheBodyUnchanged()
+    // A coding the SDK cannot decode (here deflate, which it does not advertise), wherever it is in
+    // the list, leaves the body as it was, so the deserializer reports it as before instead of
+    // reading a half-decoded body.
+    [TestCase("deflate", "gzip")]
+    [TestCase("gzip", "deflate")]
+    public async Task TestGetContextData_UnknownCodingLeavesTheBodyUnchanged(string first, string second)
     {
         var uri = "https://localhost/v1/context?application=website&environment=dev";
         var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
@@ -180,8 +182,8 @@ public class ABSmartlyServiceTests
         Mock.Get(_httpClient).Setup(x => x.GetAsync(uri)).Returns(() =>
         {
             var content = new ByteArrayContent(body);
-            content.Headers.ContentEncoding.Add("deflate");
-            content.Headers.ContentEncoding.Add("gzip");
+            content.Headers.ContentEncoding.Add(first);
+            content.Headers.ContentEncoding.Add(second);
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
         });
         byte[]? read = null;

@@ -105,16 +105,33 @@ internal static class NumberFormat
         digits = text.TrimEnd('0');
     }
 
-    // The shortest decimal digits that read back as the same double, from the first of 15, 16 and 17
-    // significant digits that round-trips.
+    // The shortest decimal digits that read back as the same double: "R" on .NET Core 3.0 and later,
+    // which gives the shortest round-trip digits, otherwise the first of 15, 16 and 17 significant
+    // digits that round-trips.
     private static void ShortestDigits(double magnitude, out string digits, out int pointPosition)
     {
+#if NETCOREAPP3_0_OR_GREATER
+        var text = magnitude.ToString("R", CultureInfo.InvariantCulture);
+        if (text.IndexOf('E') < 0)
+        {
+            // Plain "ddd.ddd" (no exponent).
+            var point = text.IndexOf('.');
+            var whole = point < 0 ? text : text.Substring(0, point) + text.Substring(point + 1);
+            var integerDigits = point < 0 ? text.Length : point;
+            var leadingZeros = 0;
+            while (leadingZeros < whole.Length - 1 && whole[leadingZeros] == '0') leadingZeros++;
+            digits = whole.Substring(leadingZeros).TrimEnd('0');
+            pointPosition = integerDigits - leadingZeros;
+            return;
+        }
+#else
         string text = null;
         for (var precision = 15; precision <= 17; precision++)
         {
             text = magnitude.ToString("E" + (precision - 1), CultureInfo.InvariantCulture);
             if (double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture) == magnitude) break;
         }
+#endif
 
         // d.ddddE+xxx
         var exponentIndex = text!.IndexOf('E');
