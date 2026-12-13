@@ -21,8 +21,10 @@ internal static class ContentDecoding
     internal static readonly string AcceptEncoding = BrotliDecoder != null ? "gzip, br" : "gzip";
 
     // The body with every coding of Content-Encoding (applied in the order listed) undone, last
-    // first. A body with no coding, or with any coding this SDK cannot decode, is returned
-    // unchanged, as before.
+    // first, as a seekable MemoryStream, like the buffered body a deserializer got before. A body
+    // with no coding, or with any coding this SDK cannot decode, is returned unchanged, as before;
+    // so is one that does not decode (corrupt, or already decoded by a handler that kept the
+    // header), which then reaches the deserializer as it did before the SDK asked for compression.
     internal static Stream Decode(Stream body, ICollection<string> contentEncoding)
     {
         if (contentEncoding == null || contentEncoding.Count == 0) return body;
@@ -40,8 +42,25 @@ internal static class ContentDecoding
                 return body;
         }
 
-        for (var i = decoders.Count - 1; i >= 0; i--) body = decoders[i](body);
-        return body;
+        if (decoders.Count == 0) return body;
+
+        var raw = new MemoryStream();
+        body.CopyTo(raw);
+        try
+        {
+            Stream decoding = new MemoryStream(raw.GetBuffer(), 0, (int)raw.Length, false);
+            for (var i = decoders.Count - 1; i >= 0; i--) decoding = decoders[i](decoding);
+            var decoded = new MemoryStream();
+            using (decoding) decoding.CopyTo(decoded);
+            decoded.Position = 0;
+            return decoded;
+        }
+        catch (Exception e) when (e is InvalidDataException || e is InvalidOperationException)
+        {
+            // GZipStream throws InvalidDataException, BrotliStream InvalidOperationException.
+            raw.Position = 0;
+            return raw;
+        }
     }
 
     private static Func<Stream, Stream> CreateBrotliDecoder()

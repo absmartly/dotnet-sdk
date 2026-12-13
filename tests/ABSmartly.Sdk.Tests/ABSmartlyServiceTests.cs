@@ -171,6 +171,67 @@ public class ABSmartlyServiceTests
     // A coding the SDK cannot decode (here deflate, which it does not advertise), wherever it is in
     // the list, leaves the body as it was, so the deserializer reports it as before instead of
     // reading a half-decoded body.
+    // A custom deserializer gets a seekable decoded body, as the buffered body it got before.
+    [TestCase(null)]
+    [TestCase("gzip")]
+    [TestCase("br")]
+    [TestCase("br, gzip")]
+    public async Task TestGetContextData_DeserializerGetsASeekableBody(string? contentEncoding)
+    {
+        var uri = "https://localhost/v1/context?application=website&environment=dev";
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, _deserializer, _serializer);
+        var plain = Encoding.UTF8.GetBytes("{\"experiments\":[]}");
+        var codings = contentEncoding?.Split(',').Select(c => c.Trim()).ToList() ?? new List<string>();
+        var body = codings.Aggregate(plain, Encode);
+        Mock.Get(_httpClient).Setup(x => x.GetAsync(uri)).Returns(() =>
+        {
+            var content = new ByteArrayContent(body);
+            foreach (var coding in codings) content.Headers.ContentEncoding.Add(coding);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        });
+        byte[]? read = null;
+        Mock.Get(_deserializer).Setup(x => x.Deserialize(It.IsAny<Stream>())).Callback<Stream>(s =>
+        {
+            s.CanSeek.Should().BeTrue();
+            read = new byte[s.Length];
+            s.Read(read, 0, read.Length);
+            s.Seek(0, SeekOrigin.Begin);
+        }).Returns(new ContextData());
+
+        await service.FetchContextDataAsync();
+
+        read.Should().Equal(plain);
+    }
+
+    // A body that does not decode as its Content-Encoding says (corrupt, or already decoded by a
+    // handler that kept the header) reaches the deserializer as it arrived, as before the SDK asked
+    // for compression: an already-decoded body still loads, a corrupt one fails as malformed data.
+    [TestCase("gzip", true)]
+    [TestCase("br", true)]
+    [TestCase("gzip", false)]
+    [TestCase("br", false)]
+    public async Task TestGetContextData_ABodyThatDoesNotDecodeIsReadAsItArrived(string coding, bool alreadyDecoded)
+    {
+        var uri = "https://localhost/v1/context?application=website&environment=dev";
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
+            _httpClientFactory, new ABSmartly.Services.DefaultContextDataDeserializer(), _serializer);
+        var json = Encoding.UTF8.GetBytes("{\"experiments\":[{\"id\":7,\"name\":\"exp_plain\"}]}");
+        var body = alreadyDecoded ? json : Encode(json, coding).Take(8).ToArray();
+        Mock.Get(_httpClient).Setup(x => x.GetAsync(uri)).Returns(() =>
+        {
+            var content = new ByteArrayContent(body);
+            content.Headers.ContentEncoding.Add(coding);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        });
+
+        if (alreadyDecoded)
+            (await service.FetchContextDataAsync()).Experiments.Should().ContainSingle().Which.Name.Should().Be("exp_plain");
+        else
+            await FluentActions.Awaiting(() => service.FetchContextDataAsync()).Should()
+                .ThrowAsync<InvalidOperationException>().WithMessage("Context data deserializer returned null*");
+    }
+
     [TestCase("deflate", "gzip")]
     [TestCase("gzip", "deflate")]
     public async Task TestGetContextData_UnknownCodingLeavesTheBodyUnchanged(string first, string second)
