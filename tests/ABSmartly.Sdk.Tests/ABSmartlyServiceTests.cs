@@ -163,7 +163,8 @@ public class ABSmartlyServiceTests
         var data = await service.FetchContextDataAsync();
 
         data.Experiments.Should().ContainSingle().Which.Name.Should().Be("exp_compressed");
-        Mock.Get(_httpClient).Verify(x => x.AddHeader("Accept-Encoding", It.Is<string>(v => AdvertisesGzipAndBr(v))),
+        Mock.Get(_httpClient).Verify(x => x.AddHeader("Accept-Encoding",
+                It.Is<string>(v => !new[] { "gzip", "br" }.Except(H.AcceptableCodings(v)).Any())),
             Times.Once);
     }
 
@@ -206,12 +207,6 @@ public class ABSmartlyServiceTests
 
         (await service.PublishAsync(new PublishEvent())).Should().BeTrue();
         Mock.Get(_httpClient).Verify(x => x.AddHeader("Accept-Encoding", It.IsAny<string>()), Times.Never);
-    }
-
-    private static bool AdvertisesGzipAndBr(string acceptEncoding)
-    {
-        var codings = H.AcceptableCodings(acceptEncoding);
-        return codings.Contains("gzip") && codings.Contains("br");
     }
 
     [TestCase("gzip, br", "gzip,br")]
