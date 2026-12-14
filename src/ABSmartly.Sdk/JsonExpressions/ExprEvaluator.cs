@@ -76,8 +76,9 @@ public class ExprEvaluator : IEvaluator
         {
             bool boolValue => boolValue.ToString().ToLowerInvariant(),
             string stringValue => stringValue,
-            { } when GetNumber(x) is { } doubleValue => doubleValue.ToString("G16",
-                new NumberFormatInfo { NumberDecimalSeparator = "." }),
+            long or ulong or int or uint or short or ushort or byte =>
+                Convert.ToString(x, CultureInfo.InvariantCulture),
+            { } when GetNumber(x) is { } doubleValue => NumberFormat.Format(doubleValue),
             _ => null
         };
     }

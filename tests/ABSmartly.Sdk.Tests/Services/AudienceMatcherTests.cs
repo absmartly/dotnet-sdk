@@ -24,6 +24,16 @@ public class AudienceMatcherTests
         _matcher.Evaluate(@"{""filter"": ""a""}", null).Should().BeNull();
     }
 
+    // Cross-SDK scenario 332.
+    [Test]
+    public void SemverOperatorsCompareANumericAttributeInPlainNotation()
+    {
+        _matcher.Evaluate(@"{""filter"": [{""semver_eq"": [{""var"": ""v0""}, {""value"": ""0.0000001""}]}]}",
+            T.MapOf("v0", 1e-7)).Should().Be(true);
+        _matcher.Evaluate(@"{""filter"": [{""semver_gt"": [{""var"": ""v0""}, {""value"": ""0.0000001""}]}]}",
+            T.MapOf("v0", 1e-7)).Should().Be(false);
+    }
+
     [Test]
     public void EvaluateReturnsBoolean()
     {

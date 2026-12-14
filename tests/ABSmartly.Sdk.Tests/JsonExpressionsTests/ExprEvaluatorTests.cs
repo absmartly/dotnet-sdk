@@ -148,8 +148,8 @@ public class ExprEvaluatorTests
         e.StringConvert(-2147483647.0).Should().Be("-2147483647");
         e.StringConvert(9007199254740991.0).Should().Be("9007199254740991");
         e.StringConvert(-9007199254740991.0).Should().Be("-9007199254740991");
-        e.StringConvert(0.9007199254740991).Should().Be("0.9007199254740991");
-        e.StringConvert(-0.9007199254740991).Should().Be("-0.9007199254740991");
+        e.StringConvert(0.9007199254740991).Should().Be("0.900719925474099");
+        e.StringConvert(-0.9007199254740991).Should().Be("-0.900719925474099");
 
         e.StringConvert(-1).Should().Be("-1");
         e.StringConvert(0).Should().Be("0");
@@ -160,6 +160,105 @@ public class ExprEvaluatorTests
         e.StringConvert(-2147483647).Should().Be("-2147483647");
         e.StringConvert(9007199254740991L).Should().Be("9007199254740991");
         e.StringConvert(-9007199254740991L).Should().Be("-9007199254740991");
+    }
+
+    // As the Java SDK (DecimalFormat with at most 15 fraction digits): plain notation, never an exponent.
+    [Test]
+    public void StringConvertFormatsNumbersInPlainNotation()
+    {
+        var e = new ExprEvaluator(Dict<IOperator>(), Dict<object>());
+
+        e.StringConvert(1e-7).Should().Be("0.0000001");
+        e.StringConvert(-1e-7).Should().Be("-0.0000001");
+        e.StringConvert(1.5e-10).Should().Be("0.00000000015");
+        e.StringConvert(1e-15).Should().Be("0.000000000000001");
+        e.StringConvert(1e-16).Should().Be("0");
+        e.StringConvert(-1e-20).Should().Be("-0");
+        e.StringConvert(-0.0).Should().Be("-0");
+        e.StringConvert(0.1 + 0.2).Should().Be("0.3");
+        e.StringConvert(0.07).Should().Be("0.07");
+        // Exact binary ties at the 16th decimal round half-even, as Java's DecimalFormat: ...87|5 rounds
+        // up to the even 8, ...12|5 stays at the even 2 (JavaScript's toFixed rounds it up to ...313).
+        e.StringConvert(3.0 / 65536).Should().Be("0.000045776367188");
+        e.StringConvert(5.0 / 65536).Should().Be("0.000076293945312");
+        e.StringConvert(1.0000000000000002).Should().Be("1");
+        e.StringConvert(100.1).Should().Be("100.1");
+        e.StringConvert(12.3).Should().Be("12.3");
+        e.StringConvert(1e16).Should().Be("10000000000000000");
+        e.StringConvert(1e21).Should().Be("1000000000000000000000");
+        e.StringConvert(1.2345678901234567e19).Should().Be("12345678901234567000");
+        // Whole numbers at the boundaries of Java's legacy rounding to tens and hundreds.
+        e.StringConvert(BitConverter.Int64BitsToDouble(0x438fffffffffffff)).Should().Be("288230376151711712");
+        e.StringConvert(BitConverter.Int64BitsToDouble(0x4390000000000000)).Should().Be("288230376151711740");
+        e.StringConvert(BitConverter.Int64BitsToDouble(0x4390000000000003)).Should().Be("288230376151711940");
+        e.StringConvert(BitConverter.Int64BitsToDouble(0x43bfffffffffffff)).Should().Be("2305843009213693700");
+        e.StringConvert(BitConverter.Int64BitsToDouble(0x43c0000000000000)).Should().Be("2305843009213694000");
+        e.StringConvert(BitConverter.Int64BitsToDouble(0x43c0000000000005)).Should().Be("2305843009213696500");
+        e.StringConvert(BitConverter.Int64BitsToDouble(0x43dfffffffffffff)).Should().Be("9223372036854774800");
+        e.StringConvert(BitConverter.Int64BitsToDouble(unchecked((long)0xc3c0000000000001))).Should().Be("-2305843009213694500");
+        e.StringConvert(double.NaN).Should().Be("NaN");
+        // The largest doubles, whose 15-digit candidate overflows, as Java's DecimalFormat writes them.
+        e.StringConvert(double.MaxValue).Should().Be("17976931348623157" + new string('0', 292));
+        e.StringConvert(-double.MaxValue).Should().Be("-17976931348623157" + new string('0', 292));
+        e.StringConvert(double.Epsilon).Should().Be("0");
+        e.StringConvert(1.5f).Should().Be("1.5");
+        e.StringConvert(2.5m).Should().Be("2.5");
+        e.StringConvert(ulong.MaxValue).Should().Be("18446744073709551615");
+        e.StringConvert(long.MinValue).Should().Be("-9223372036854775808");
+        e.StringConvert((byte)7).Should().Be("7");
+    }
+
+    // Each line of the resource is a double (its IEEE-754 bits) and the string the Java SDK's
+    // ExprEvaluator.stringConvert gives for it on OpenJDK 25: fixed cases, random fractions,
+    // magnitudes from 1e-15 to 1e15, decimals with up to 18 places and random bit patterns
+    // (subnormal and huge values included). Only 1e23 and 2e23 differ: Java's legacy conversion
+    // writes them from non-shortest digits (9.999999999999999E22), which this SDK does not copy. It
+    // does the same for some other integers of 2^63 and above (0x4413f5bfdee11780 is
+    // 92049063679667210000 in Java, 92049063679667200000 here); attribute values that large do
+    // not come from the platform.
+    [Test]
+    public void StringConvertMatchesTheJavaSdk()
+    {
+        var e = new ExprEvaluator(Dict<IOperator>(), Dict<object>());
+        using var stream = GetType().Assembly
+            .GetManifestResourceStream("ABSmartly.Sdk.Tests.Resources.jsonexpr.java-string-convert-vectors.tsv")!;
+        using var reader = new StreamReader(stream);
+
+        var count = 0;
+        var mismatches = new List<string>();
+        while (reader.ReadLine() is { } line)
+        {
+            if (line.Length == 0 || line.StartsWith("#")) continue;
+            var fields = line.Split('\t');
+            var value = BitConverter.Int64BitsToDouble(Convert.ToInt64(fields[0], 16));
+            var actual = e.StringConvert(value);
+            if (actual != fields[1]) mismatches.Add($"{fields[0]}: Java {fields[1]}, got {actual}");
+            count++;
+        }
+
+        count.Should().BeGreaterThan(3000);
+        mismatches.Should().Equal(
+            "44b52d02c7e14af6: Java 99999999999999990000000, got 100000000000000000000000",
+            "44c52d02c7e14af6: Java 199999999999999980000000, got 200000000000000000000000");
+    }
+
+    [Test]
+    public void StringConvertIsCultureIndependent()
+    {
+        var previous = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+            var e = new ExprEvaluator(Dict<IOperator>(), Dict<object>());
+            e.StringConvert(2.5).Should().Be("2.5");
+            e.StringConvert(-1e-7).Should().Be("-0.0000001");
+            e.StringConvert(1234567.25).Should().Be("1234567.25");
+            e.StringConvert(-1234567L).Should().Be("-1234567");
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = previous;
+        }
     }
 
     [Test]

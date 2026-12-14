@@ -96,6 +96,18 @@ public class SemverComparatorTests
         Cmp(2.5, "2.5.0").Should().Be(0);
     }
 
+    // Cross-SDK scenario 332: a numeric operand compares as its plain-notation string, as the Java and
+    // JavaScript SDKs, so 1e-7 is "0.0000001" (not "1E-07", a version core "1E" with pre-release "07").
+    [Test]
+    public void NumericOperandUsesPlainNotation()
+    {
+        Cmp(1e-7, "0.0000001").Should().Be(0);
+        Cmp("0.0000001", 1e-7).Should().Be(0);
+        Cmp(1e-7, "0.0000002").Should().Be(-1);
+        Cmp(1e21, "1000000000000000000000").Should().Be(0);
+        Cmp(0.1 + 0.2, "0.3").Should().Be(0);
+    }
+
     [Test]
     public void NumericOperandIsCultureIndependent()
     {
