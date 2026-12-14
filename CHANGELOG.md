@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.6.3
+## 1.6.3 (2026-12-14)
 
-Unreleased. There are no source or binary API breaks against 1.6.2, enforced at build time by package validation against the published 1.6.2 package. No new dependencies.
+There are no source or binary API breaks against 1.6.2, enforced at build time by package validation against the published 1.6.2 package. No new dependencies.
 
 ### Fixed
 - The context fetch (`GET {endpoint}/context`, on create and on every refresh) now asks for a compressed body, `Accept-Encoding: gzip, br`, and decodes a gzip or br body, as the cross-SDK suite requires (`contextFetchCompression`, `contextFetchBrotli`), so the context payload no longer travels uncompressed. The SDK decodes the body itself from its `Content-Encoding`, so this works with the HTTP client `AddABsmartly` registers and with your own `IABsmartlyHttpClient`/`IABsmartlyHttpClientFactory`; a handler that already decompresses (`AutomaticDecompression`) removes the coding it decoded, so the body is not decoded twice. A response without `Content-Encoding`, with a coding the SDK cannot decode, or whose body the platform decoder rejects (for example one a custom transport already decompressed without removing the header), is read as it arrived, as before. When the SDK decodes a body, a custom `IContextDataDeserializer` gets it as a seekable stream at position 0, like the buffered body it got before, and the SDK reads a custom transport's response stream only asynchronously; a body the SDK does not decode is handed to the deserializer as before. br uses the platform's `BrotliStream` (.NET Core 3.0 and later, including every .NET 5+ app on the netstandard2.0 build); on .NET Framework, which has none, only gzip is advertised. The publish (`PUT`) and the HTTP handler `AddABsmartly` registers are unchanged. **Who is affected:** every app: context fetches are smaller where the Collector (or a proxy in front of it) compresses them; nothing changes where it does not. An app whose own `IABsmartlyHttpClient` already sent an `Accept-Encoding` header now sends the SDK's as well on the context fetch, and gets the decoded body as before.
