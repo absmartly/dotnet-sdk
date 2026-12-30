@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using ABSmartly.Models;
 using ABSmartly.Services;
 using ABSmartly.Time;
@@ -41,11 +42,11 @@ public class DefaultPublisherRetryTests
     private static Task<HttpResponseMessage> Status(int status) =>
         Task.FromResult(new HttpResponseMessage((HttpStatusCode)status) { Content = new ByteArrayContent(Array.Empty<byte>()) });
 
-    private Context CreateContext()
+    private Context CreateContext(IContextEventSerializer? serializer = null)
     {
         var factory = Mock.Of<IABsmartlyHttpClientFactory>(x => x.CreateClient() == _httpClient.Object);
         var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
-            factory, Mock.Of<IContextDataDeserializer>(), _serializer.Object);
+            factory, Mock.Of<IContextDataDeserializer>(), serializer ?? _serializer.Object);
         var logger = new Mock<IContextEventLogger>();
         logger.Setup(x => x.HandleEvent(It.IsAny<IContext>(), It.IsAny<EventType>(), It.IsAny<object>()))
             .Callback<IContext, EventType, object>((_, t, e) => _events.Add((t, e)));
@@ -58,6 +59,197 @@ public class DefaultPublisherRetryTests
 
     private EventType[] PublishOutcomes() =>
         _events.Select(e => e.Type).Where(t => t is EventType.Publish or EventType.Error).ToArray();
+
+    private Context WithCollector(Func<byte[], Task<HttpResponseMessage>> send)
+    {
+        _httpClient.Setup(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()))
+            .Returns<string, HttpContent>(async (_, content) => await send(await content.ReadAsByteArrayAsync()));
+        return CreateContext(new DefaultContextEventSerializer());
+    }
+
+    private static string[] Names(byte[] body)
+    {
+        using var json = JsonDocument.Parse(body);
+        return new[] { "exposures", "goals" }.Where(key => json.RootElement.TryGetProperty(key, out _))
+            .SelectMany(key => json.RootElement.GetProperty(key).EnumerateArray())
+            .Select(item => item.GetProperty("name").GetString()!).ToArray();
+    }
+
+    [Test]
+    public async Task OutageRecoveryDrainsEscapedJsonWithinTheWireLimit()
+    {
+        var requests = new List<(int Bytes, int Goals)>();
+        var context = WithCollector(body =>
+        {
+            requests.Add((body.Length, Names(body).Length));
+            return Status(body.Length > 10 * 1024 * 1024 ? 413 : requests.Count <= 3 ? 401 : 200);
+        });
+        var properties = new Dictionary<string, object> { ["payload"] = new string('é', 616_666) };
+        for (var i = 1; i <= 3; i++)
+        {
+            context.Track($"goal{i}", properties);
+            await FluentActions.Awaiting(context.PublishAsync).Should().ThrowAsync<InvalidOperationException>();
+            context.PendingCount.Should().Be(i);
+        }
+
+        context.Track("goal4", properties);
+        TestContext.WriteLine(string.Join(", ", requests));
+        await context.PublishAsync();
+        TestContext.WriteLine(string.Join(", ", requests));
+        context.PendingCount.Should().Be(0);
+        requests.Select(r => r.Goals).Should().Equal(1, 2, 2, 2, 2);
+        requests.Max(r => r.Bytes).Should().BeLessOrEqualTo(9 * 1024 * 1024);
+        _events.Where(e => e.Type == EventType.Publish).SelectMany(e => ((PublishEvent)e.Data).Goals)
+            .Select(g => g.Name).Should().Equal("goal1", "goal2", "goal3", "goal4");
+    }
+
+    [Test]
+    public async Task UnitFanoutCountsExposuresAndGoalsAndSendsSequentially()
+    {
+        var gate = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = new List<string[]>();
+        var context = WithCollector(body =>
+        {
+            requests.Add(Names(body));
+            return requests.Count == 1 ? gate.Task : Status(200);
+        });
+        context.SetUnit("user_id", "user");
+        context.GetTreatment("exp_test_ab");
+        for (var i = 0; i < 4500; i++) context.Track($"goal{i}", null!);
+
+        var publish = context.PublishAsync();
+        requests.Should().ContainSingle();
+        gate.SetResult(await Status(200));
+        await publish;
+        requests.Select(r => r.Length).Should().Equal(4500, 1);
+        requests[0][0].Should().Be("exp_test_ab");
+        requests[1].Should().Equal("goal4499");
+        context.PendingCount.Should().Be(0);
+    }
+
+    [Test]
+    public async Task After413AndPartialSuccessOnlyUnconfirmedEventsPrecedeConcurrentTracking()
+    {
+        var requests = new List<string[]>();
+        var gate = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var context = WithCollector(body =>
+        {
+            requests.Add(Names(body));
+            return requests.Count switch { 1 => Status(413), 3 => gate.Task, _ => Status(200) };
+        });
+        context.GetTreatment("exp_test_ab");
+        foreach (var name in new[] { "first", "second", "third" }) context.Track(name, null!);
+
+        var publish = context.PublishAsync();
+        context.Track("during", null!);
+        gate.SetResult(await Status(401));
+        await FluentActions.Awaiting(() => publish).Should().ThrowAsync<InvalidOperationException>();
+        context.PendingCount.Should().Be(3);
+        PublishOutcomes().Should().Equal(EventType.Publish, EventType.Error);
+        await context.FinalizeAsync();
+        requests.Select(r => string.Join(",", r)).Should().Equal(
+            "exp_test_ab,first,second,third", "exp_test_ab,first", "second,third", "second,third,during");
+        context.PendingCount.Should().Be(0);
+    }
+
+    [Test]
+    public void RejectedSingleDoesNotBlockLaterGoalsOrResendEqualAcceptedGoals()
+    {
+        var attempts = 0;
+        var context = WithCollector(_ => Status(++attempts is 1 or 2 ? 413 : 200));
+        context.Track("same", null!);
+        context.Track("same", null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
+        attempts.Should().Be(3);
+        PublishOutcomes().Should().Equal(EventType.Publish, EventType.Error);
+        context.Close();
+        context.PendingCount.Should().Be(0);
+        attempts.Should().Be(4);
+    }
+
+    [Test]
+    public void Repeated413StopsAfterTwoConsecutiveSingleRejections()
+    {
+        var requests = new List<int>();
+        var context = WithCollector(body =>
+        {
+            requests.Add(Names(body).Length);
+            return Status(413);
+        });
+        for (var i = 0; i < 8; i++) context.Track($"goal{i}", null!);
+        FluentActions.Invoking(context.Close).Should().Throw<InvalidOperationException>();
+        requests.Should().Equal(8, 4, 2, 1, 1);
+        context.PendingCount.Should().Be(8);
+        context.IsClosed().Should().BeFalse();
+    }
+
+    [Test]
+    public void SingleGoalFitsAtTenMiBAndOneExtraByteStaysPendingWhileLaterGoalsPass()
+    {
+        const int max = 10 * 1024 * 1024;
+        var sizes = new List<int>();
+        var context = WithCollector(body =>
+        {
+            sizes.Add(body.Length);
+            return Status(200);
+        });
+        void Track(int length) => context.Track("goal", new Dictionary<string, object> { ["payload"] = new string('x', length) });
+        context.SetAttribute("region", "São Paulo");
+        Track(0);
+        context.Publish();
+        Track(max - sizes[0]);
+        context.Publish();
+        sizes[1].Should().Be(max);
+
+        Track(max - sizes[0] + 1);
+        context.Track("small", null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
+        sizes.Should().HaveCount(3);
+        sizes[2].Should().BeLessThan(1024);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        sizes.Should().HaveCount(3);
+        context.PendingCount.Should().Be(1);
+    }
+
+    [Test]
+    public void OversizedSharedMetadataSendsNothingAndRetainsAllEvents()
+    {
+        var context = WithCollector(_ => Status(200));
+        context.SetAttribute("payload", new string('x', 10 * 1024 * 1024));
+        context.Track("first", null!);
+        context.Track("last", null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>().WithMessage("*10 MiB*");
+        context.PendingCount.Should().Be(2);
+        _httpClient.Verify(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()), Times.Never);
+    }
+
+    [TestCase(0, 1)]
+    [TestCase(1, 2)]
+    public void TargetIncludesSharedAttributesAndArrayOverhead(int extra, int count)
+    {
+        const int target = 9 * 1024 * 1024;
+        var sizes = new List<int>();
+        var context = WithCollector(body =>
+        {
+            sizes.Add(body.Length);
+            return Status(200);
+        });
+        void Pair(int length)
+        {
+            context.Track("first", new Dictionary<string, object> { ["payload"] = new string('x', length) });
+            context.Track("last", null!);
+            context.Publish();
+        }
+        context.SetAttribute("region", "São Paulo");
+        Pair(0);
+        Pair(target - sizes[0] + extra);
+        sizes.Skip(1).Should().HaveCount(count);
+        if (extra == 0) sizes[1].Should().Be(target);
+        else sizes.Max().Should().BeLessThan(target);
+        context.PendingCount.Should().Be(0);
+    }
 
     [TestCase(500)]
     [TestCase(502)]

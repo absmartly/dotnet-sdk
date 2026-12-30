@@ -707,8 +707,11 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
                 requests = SplitByServingUnits(exposures, achievements, units);
 
                 _publishScope.Value = new PublishScope(inFlight.Task, _publishScope.Value);
-                foreach (var request in requests)
+                var service = (_eventHandler as DefaultContextPublisher)?.BatchService;
+                var batches = service == null ? null : new PublishBatches(service, delivered);
+                for (var i = 0; i < requests.Length; i++)
                 {
+                    var request = requests[i];
                     var publishEvent = new PublishEvent
                     {
                         Hashed = true,
@@ -722,22 +725,30 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
                         Goals = request.Goals
                     };
 
-                    var publishTask = _eventHandler.PublishAsync(this, publishEvent) ??
-                                      throw new InvalidOperationException("Context publisher returned no task.");
-                    await publishTask.ConfigureUnboundContinuation();
-                    delivered.Add(publishEvent);
+                    if (batches != null)
+                    {
+                        if (!await batches.PublishAsync(publishEvent).ConfigureUnboundContinuation()) continue;
+                    }
+                    else
+                    {
+                        var publishTask = _eventHandler.PublishAsync(this, publishEvent) ??
+                                          throw new InvalidOperationException("Context publisher returned no task.");
+                        await publishTask.ConfigureUnboundContinuation();
+                        delivered.Add(publishEvent);
+                    }
+                    requests[i] = default;
                 }
 
+                if (batches?.Failure != null) throw batches.Failure;
                 return new FlushOutcome(delivered.ToArray(), null);
             }
             catch (Exception e)
             {
                 // Null requests: the failure came before the first one, so the whole batch goes back.
-                var pending = requests?.Skip(delivered.Count).ToArray();
-                var restoredExposures = pending == null ? exposures
-                    : pending.SelectMany(r => r.Exposures ?? Array.Empty<Exposure>()).ToArray();
-                var restoredGoals = pending == null ? achievements
-                    : pending.SelectMany(r => r.Goals ?? Array.Empty<GoalAchievement>()).ToArray();
+                var restoredExposures = requests == null ? exposures
+                    : requests.SelectMany(r => r.Exposures ?? Array.Empty<Exposure>()).Where(x => x != null).ToArray();
+                var restoredGoals = requests == null ? achievements
+                    : requests.SelectMany(r => r.Goals ?? Array.Empty<GoalAchievement>()).Where(g => g != null).ToArray();
                 try
                 {
                     Monitor.Enter(_eventLock);

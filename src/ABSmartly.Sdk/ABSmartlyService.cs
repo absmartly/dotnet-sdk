@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using ABSmartly.Extensions;
 using ABSmartly.Internal;
 using ABSmartly.Models;
+using ABSmartly.Services;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Logging;
 
@@ -148,19 +149,26 @@ public class ABSmartlyService : IABSmartlyServiceClient
         }
     }
 
-    public async Task<bool> PublishAsync(PublishEvent publishEvent)
+    internal bool UsesDefaultSerializer => _eventSerializer.GetType() == typeof(DefaultContextEventSerializer);
+
+    public async Task<bool> PublishAsync(PublishEvent publishEvent) =>
+        await PublishCoreAsync(publishEvent, null).ConfigureUnboundContinuation() == PublishResult.Accepted;
+
+    internal async Task<PublishResult> PublishCoreAsync(PublishEvent publishEvent, int? byteLimit)
     {
         try
         {
             using var httpClient = _httpClientFactory.CreateClient();
             SetupDefaultHeaders(httpClient);
 
-            var serializedEvent = _eventSerializer.Serialize(publishEvent);
+            var serializedEvent = byteLimit == null
+                ? _eventSerializer.Serialize(publishEvent)
+                : ((DefaultContextEventSerializer)_eventSerializer).Serialize(publishEvent, byteLimit);
             if (serializedEvent == null)
             {
                 var message = "Event serializer returned null";
                 _logger?.LogError(message);
-                return false;
+                return PublishResult.Failed;
             }
 
             var content = new ByteArrayContent(serializedEvent);
@@ -171,15 +179,19 @@ public class ABSmartlyService : IABSmartlyServiceClient
             if (!result.IsSuccessStatusCode)
             {
                 _logger?.LogError("Publish event failed: HTTP {StatusCode} {ReasonPhrase}", (int)result.StatusCode, result.ReasonPhrase);
-                return false;
+                return (int)result.StatusCode == 413 ? PublishResult.RejectedSize : PublishResult.Failed;
             }
 
-            return true;
+            return PublishResult.Accepted;
+        }
+        catch (DefaultContextEventSerializer.LimitExceededException)
+        {
+            return PublishResult.TooLarge;
         }
         catch (Exception e)
         {
             _logger?.LogError(e, "Error publishing event: {Message}", e.Message);
-            return false;
+            return PublishResult.Failed;
         }
     }
 

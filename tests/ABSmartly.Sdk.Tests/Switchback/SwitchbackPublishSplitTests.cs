@@ -31,6 +31,38 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
     private Experiment Linked() { var e = NewSwitchback(2, Hour); e.SwitchbackClusters = Clusters(UnitType, "city", "user_id", "user_city"); return e; }
 
     [Test]
+    public void RejectedSwitchbackRetainsItsServingUnitsWhileLaterGoalsPass()
+    {
+        var bodies = new List<string>();
+        var http = new Mock<IABsmartlyHttpClient>();
+        http.Setup(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()))
+            .Returns<string, HttpContent>(async (_, content) =>
+            {
+                bodies.Add(await content.ReadAsStringAsync());
+                return new HttpResponseMessage((System.Net.HttpStatusCode)(bodies.Count == 1 ? 413 : 200));
+            });
+        var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "key"),
+            Mock.Of<IABsmartlyHttpClientFactory>(x => x.CreateClient() == http.Object),
+            Mock.Of<IContextDataDeserializer>(), new DefaultContextEventSerializer());
+        Publisher = new DefaultContextPublisher(service);
+        var events = new List<(EventType, object)>();
+        var context = WithLogger(events, DataOf(Linked()));
+        Clock.Now = Anchor + Hour + 1;
+        context.SetAttribute("city", "Faro");
+        context.SetAttribute("number", 3.0);
+        context.GetTreatment("exp_sb");
+        context.SetUnit("user_id", "u1");
+        context.Track("purchase", null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
+        context.Close();
+        bodies.Should().HaveCount(3);
+        bodies[0].Should().Be(bodies[2]).And.Contain("exp_sb").And.NotContain("user_id");
+        bodies[1].Should().Contain("purchase").And.Contain("user_id").And.NotContain("exp_sb");
+        bodies.Should().OnlyContain(body => body.Contains("\"value\":3.0"));
+    }
+
+    [Test]
     public void LoggerSeesEverySplitRequest()
     {
         var events = new List<(EventType, object)>();

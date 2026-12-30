@@ -14,6 +14,13 @@ public class DefaultContextPublisher : IContextPublisher
         _client = client;
     }
 
+    internal ABSmartlyService BatchService =>
+        GetType() == typeof(DefaultContextPublisher) && _client is ABSmartlyService service &&
+        service.GetType() == typeof(ABSmartlyService) && service.UsesDefaultSerializer ? service : null;
+
+    internal static InvalidOperationException PublishFailure() =>
+        new("Publish failed: the collector did not accept the events.");
+
     public async Task PublishAsync(IContext context, PublishEvent publishEvent)
     {
         // Not bound to the caller's SynchronizationContext: a close blocked on the UI
@@ -23,6 +30,6 @@ public class DefaultContextPublisher : IContextPublisher
         // retries, an event that could not be serialized) is raised, so the context keeps the events
         // queued for the next publish, as the Java and JavaScript SDKs.
         if (!published)
-            throw new InvalidOperationException("Publish failed: the collector did not accept the events.");
+            throw PublishFailure();
     }
 }
