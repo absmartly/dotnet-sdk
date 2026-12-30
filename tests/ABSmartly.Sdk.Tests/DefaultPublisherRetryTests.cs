@@ -42,7 +42,7 @@ public class DefaultPublisherRetryTests
     private static Task<HttpResponseMessage> Status(int status) =>
         Task.FromResult(new HttpResponseMessage((HttpStatusCode)status) { Content = new ByteArrayContent(Array.Empty<byte>()) });
 
-    private Context CreateContext(IContextEventSerializer? serializer = null)
+    private Context CreateContext(IContextEventSerializer? serializer = null, ContextConfig? config = null)
     {
         var factory = Mock.Of<IABsmartlyHttpClientFactory>(x => x.CreateClient() == _httpClient.Object);
         var service = new ABSmartlyService(H.ServiceConfig("website", "https://localhost/v1", "dev", "test-api-key"),
@@ -53,7 +53,7 @@ public class DefaultPublisherRetryTests
             {
                 lock (_events) _events.Add((t, e));
             });
-        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
+        config ??= new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
         config.SetUnit("session_id", "e791e240fcd3df7d238cfc285f475e8152fcc0ec");
         return Context.CreateWithData(config, _data, Clock.Fixed(1_620_000_000_000L), Mock.Of<IContextDataProvider>(),
             new DefaultContextPublisher(service), logger.Object, new DefaultVariableParser(),
@@ -63,11 +63,11 @@ public class DefaultPublisherRetryTests
     private EventType[] PublishOutcomes() =>
         _events.Select(e => e.Type).Where(t => t is EventType.Publish or EventType.Error).ToArray();
 
-    private Context WithCollector(Func<byte[], Task<HttpResponseMessage>> send)
+    private Context WithCollector(Func<byte[], Task<HttpResponseMessage>> send, ContextConfig? config = null)
     {
         _httpClient.Setup(x => x.PutAsync(It.IsAny<string>(), It.IsAny<HttpContent>()))
             .Returns<string, HttpContent>(async (_, content) => await send(await content.ReadAsByteArrayAsync()));
-        return CreateContext(new DefaultContextEventSerializer());
+        return CreateContext(new DefaultContextEventSerializer(), config);
     }
 
     private static string[] Names(byte[] body)
@@ -195,17 +195,24 @@ public class DefaultPublisherRetryTests
         context.PendingCount.Should().Be(0);
     }
 
-    [Test]
-    public void SplitPreservesSinglePassSharedAttributes()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SplitPreservesSinglePassSharedAttributes(bool switchback)
     {
+        if (switchback)
+        {
+            using var stream = GetType().Assembly.GetManifestResourceStream("ABSmartly.Sdk.Tests.Resources.switchback_context.json")!;
+            _data = new DefaultContextDataDeserializer().Deserialize(stream);
+        }
+        var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
+        config.SetAttribute("values", Drain(new Queue<int>(new[] { 42 })));
         var requests = new List<string>();
         var context = WithCollector(body =>
         {
             using var json = JsonDocument.Parse(body);
             requests.Add(json.RootElement.GetProperty("attributes")[0].GetProperty("value").GetRawText());
             return Status(requests.Count == 1 ? 413 : 200);
-        });
-        context.SetAttribute("values", Drain(new Queue<int>(new[] { 42 })));
+        }, config);
         context.Track("first", null!);
         context.Track("second", null!);
         context.Publish();

@@ -51,10 +51,16 @@ public class DefaultContextEventSerializer : IContextEventSerializer
     {
         var options = Options(switchback);
         var batch = new JsonSerializerOptions(options);
-        batch.Converters.Add(new SnapshotConverter<IDictionary<string, object>>(options, enclosingDepth: 3));
-        if (!switchback) batch.Converters.Add(new SnapshotConverter<Models.Attribute[]>(options, enclosingDepth: 1));
+        var attributes = switchback
+            ? SwitchbackAttributePath.PublishOptionsFor(NestedOptions(SwitchbackAttributePath.WireOptions.Value, 1))
+            : options;
+        batch.Converters.Add(new SnapshotConverter<IDictionary<string, object>>(NestedOptions(options, 3)));
+        batch.Converters.Add(new SnapshotConverter<Models.Attribute[]>(NestedOptions(attributes, 1)));
         return batch;
     }
+
+    private static JsonSerializerOptions NestedOptions(JsonSerializerOptions options, int enclosingDepth) =>
+        new(options) { MaxDepth = (options.MaxDepth == 0 ? 64 : options.MaxDepth) - enclosingDepth };
 
     internal static void ReleaseSnapshots(GoalAchievement[] goals)
     {
@@ -68,13 +74,7 @@ public class DefaultContextEventSerializer : IContextEventSerializer
         internal static readonly ConditionalWeakTable<T, byte[]> Snapshots = new();
         private readonly JsonSerializerOptions _options;
 
-        internal SnapshotConverter(JsonSerializerOptions options, int enclosingDepth)
-        {
-            _options = new JsonSerializerOptions(options)
-            {
-                MaxDepth = (options.MaxDepth == 0 ? 64 : options.MaxDepth) - enclosingDepth
-            };
-        }
+        internal SnapshotConverter(JsonSerializerOptions options) => _options = options;
 
         public override T Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
             throw new NotSupportedException();
