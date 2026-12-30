@@ -152,6 +152,7 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
     private readonly Dictionary<string, long> _clusterRootReadAt = new(StringComparer.Ordinal);
 
     private volatile int _pendingCount;
+    private long _publishSequence;
     private int _refreshing;
     private volatile int _attrsSeq;
     private volatile CancellationTokenSource _refreshTimer;
@@ -704,11 +705,15 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
                     Uid = Encoding.ASCII.GetString(GetUnitHash(kv.Key, kv.Value))
                 }).ToArray();
                 var publishedAt = PublishedAt(exposures, achievements);
-                requests = SplitByServingUnits(exposures, achievements, units);
+                var flush = Interlocked.Increment(ref _publishSequence);
+                requests = SplitForPublish(exposures, achievements, units, flush);
 
                 _publishScope.Value = new PublishScope(inFlight.Task, _publishScope.Value);
-                foreach (var request in requests)
+                var service = (_eventHandler as DefaultContextPublisher)?.BatchService;
+                var batches = service == null ? null : new PublishBatches(service, delivered, flush);
+                for (var i = 0; i < requests.Length; i++)
                 {
+                    var request = requests[i];
                     var publishEvent = new PublishEvent
                     {
                         Hashed = true,
@@ -722,22 +727,30 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
                         Goals = request.Goals
                     };
 
-                    var publishTask = _eventHandler.PublishAsync(this, publishEvent) ??
-                                      throw new InvalidOperationException("Context publisher returned no task.");
-                    await publishTask.ConfigureUnboundContinuation();
-                    delivered.Add(publishEvent);
+                    if (batches != null)
+                    {
+                        if (!await batches.PublishAsync(publishEvent).ConfigureUnboundContinuation()) continue;
+                    }
+                    else
+                    {
+                        var publishTask = _eventHandler.PublishAsync(this, publishEvent) ??
+                                          throw new InvalidOperationException("Context publisher returned no task.");
+                        await publishTask.ConfigureUnboundContinuation();
+                        delivered.Add(publishEvent);
+                    }
+                    requests[i] = default;
                 }
 
+                if (batches?.Failure != null) throw batches.Failure;
                 return new FlushOutcome(delivered.ToArray(), null);
             }
             catch (Exception e)
             {
                 // Null requests: the failure came before the first one, so the whole batch goes back.
-                var pending = requests?.Skip(delivered.Count).ToArray();
-                var restoredExposures = pending == null ? exposures
-                    : pending.SelectMany(r => r.Exposures ?? Array.Empty<Exposure>()).ToArray();
-                var restoredGoals = pending == null ? achievements
-                    : pending.SelectMany(r => r.Goals ?? Array.Empty<GoalAchievement>()).ToArray();
+                var restoredExposures = requests == null ? exposures
+                    : requests.SelectMany(r => r.Exposures ?? Array.Empty<Exposure>()).Where(x => x != null).ToArray();
+                var restoredGoals = requests == null ? achievements
+                    : requests.SelectMany(r => r.Goals ?? Array.Empty<GoalAchievement>()).Where(g => g != null).ToArray();
                 try
                 {
                     Monitor.Enter(_eventLock);
@@ -779,6 +792,39 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
             foreach (var goal in goals)
                 if (goal.AchievedAt > publishedAt) publishedAt = goal.AchievedAt;
         return publishedAt;
+    }
+
+    private (int UnitCount, Exposure[] Exposures, GoalAchievement[] Goals)[] SplitForPublish(
+        Exposure[] exposures, GoalAchievement[] goals, Unit[] units, long currentFlush)
+    {
+        if (exposures?.Any(e => e.LastSizeRejectionFlush > 0) != true &&
+            goals?.Any(g => g.LastSizeRejectionFlush > 0) != true)
+            return SplitByServingUnits(exposures, goals, units);
+
+        exposures ??= Array.Empty<Exposure>();
+        goals ??= Array.Empty<GoalAchievement>();
+        var oldest = exposures.Select(e => e.LastSizeRejectionFlush).Concat(goals.Select(g => g.LastSizeRejectionFlush))
+            .Where(flush => flush > 0).Min();
+        Exposure overdueExposure = null;
+        GoalAchievement overdueGoal = null;
+        if (oldest < currentFlush - 1)
+        {
+            var fresh = exposures.Any(e => e.LastSizeRejectionFlush == 0) || goals.Any(g => g.LastSizeRejectionFlush == 0);
+            var firstExposure = exposures.FirstOrDefault(e => e.LastSizeRejectionFlush == oldest);
+            if (firstExposure == null && (fresh || exposures.Length > 0))
+                overdueGoal = goals.First(g => g.LastSizeRejectionFlush == oldest);
+            else if (fresh || exposures.Any(e => HasLateLinkedUnit(e, units)))
+                overdueExposure = firstExposure;
+        }
+
+        var byExposure = exposures.OrderBy(e => e.LastSizeRejectionFlush)
+            .ToLookup(e => ReferenceEquals(e, overdueExposure) ? -1 : Math.Sign(e.LastSizeRejectionFlush));
+        var byGoal = goals.OrderBy(g => g.LastSizeRejectionFlush)
+            .ToLookup(g => ReferenceEquals(g, overdueGoal) ? -1 : Math.Sign(g.LastSizeRejectionFlush));
+        var priorities = byExposure.Select(g => g.Key).Union(byGoal.Select(g => g.Key)).OrderBy(n => n);
+        return priorities.SelectMany(priority => SplitByServingUnits(
+            byExposure.Contains(priority) ? byExposure[priority].ToArray() : null,
+            byGoal.Contains(priority) ? byGoal[priority].ToArray() : null, units)).ToArray();
     }
 
     // The Collector replays a switchback exposure's cluster from the request's units. A switchback

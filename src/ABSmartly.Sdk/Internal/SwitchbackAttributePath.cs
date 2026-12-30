@@ -301,14 +301,16 @@ internal sealed class SwitchbackAttributePath
     // The publish serializer's options with attribute values written in the wire encoding, used by
     // DefaultContextEventSerializer for a context with switchbacks: everything but the attribute
     // values serializes as before.
-    internal static readonly Lazy<JsonSerializerOptions> PublishOptions = new(() =>
+    internal static readonly Lazy<JsonSerializerOptions> PublishOptions = new(() => PublishOptionsFor(WireOptions.Value));
+
+    internal static JsonSerializerOptions PublishOptionsFor(JsonSerializerOptions wireOptions)
     {
         var options = new JsonSerializerOptions(JsonOptionsProvider.Default.SerializerOptions);
-        options.Converters.Add(new WireAttributeConverter());
+        options.Converters.Add(new WireAttributeConverter(wireOptions));
         return options;
-    });
+    }
 
-    private sealed class WireAttributeConverter : JsonConverter<Models.Attribute>
+    private sealed class WireAttributeConverter(JsonSerializerOptions wireOptions) : JsonConverter<Models.Attribute>
     {
         public override Models.Attribute Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
             throw new NotSupportedException();
@@ -322,7 +324,7 @@ internal sealed class SwitchbackAttributePath
             {
                 writer.WritePropertyName(naming.ConvertName(nameof(Models.Attribute.Value)));
                 if (value.WireValue is JsonElement frozen) frozen.WriteTo(writer);
-                else JsonSerializer.Serialize(writer, value.Value, WireOptions.Value);
+                else JsonSerializer.Serialize(writer, value.Value, wireOptions);
             }
 
             writer.WriteNumber(naming.ConvertName(nameof(Models.Attribute.SetAt)), value.SetAt);

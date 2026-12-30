@@ -29,6 +29,8 @@ public sealed class Exposure
     // linked unit set after serving can change the Collector's replay.
     internal string[] LinkedUnitTypes { get; set; }
 
+    internal long LastSizeRejectionFlush { get; set; }
+
     private string DebugView =>
         $"Exposure{{id={Id}, name={Name}, unit={Unit}, variant={Variant}, exposedAt={ExposedAt}, assigned={Assigned}, eligible={Eligible}, overridden={Overridden}, fullOn={FullOn}, custom={Custom}, audienceMismatch={AudienceMismatch}, ruleOverride={RuleOverride}}}";
 
