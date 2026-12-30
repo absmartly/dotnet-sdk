@@ -18,7 +18,7 @@ internal enum PublishResult
 internal sealed class PublishBatches
 {
     private const int TargetBytes = 9 * 1024 * 1024;
-    private const int MaxBytes = 10 * 1024 * 1024;
+    internal const int MaxBytes = 10 * 1024 * 1024;
     private const int TargetMessages = 9000;
     private const int MaxAttemptsAfter413 = 32;
     private readonly ABSmartlyService _service;
@@ -59,6 +59,7 @@ internal sealed class PublishBatches
             if (result == PublishResult.RejectedSize) _attemptsLeft ??= MaxAttemptsAfter413;
             if (result == PublishResult.Accepted)
             {
+                DefaultContextEventSerializer.ReleaseSnapshots(batch.Goals);
                 _delivered.Add(batch);
                 if (batch != request)
                 {
@@ -83,15 +84,8 @@ internal sealed class PublishBatches
                 if (result == PublishResult.TooLarge && !failed && total > 1 && !MetadataFits(request)) return false;
                 if (start < exposureCount) request.Exposures[start].LastSizeRejectionFlush = _flush;
                 else request.Goals[start - exposureCount].LastSizeRejectionFlush = _flush;
-                if (result == PublishResult.RejectedSize)
-                {
-                    if (++_rejected >= 2) throw Failure;
-                    batchLimit = 1;
-                }
-                else
-                {
-                    batchLimit = remoteLimit;
-                }
+                if (result == PublishResult.RejectedSize && ++_rejected >= 2) throw Failure;
+                batchLimit = result == PublishResult.RejectedSize ? 1 : remoteLimit;
                 failed = true;
             }
             start += count;
@@ -124,16 +118,8 @@ internal sealed class PublishBatches
             Attributes = request.Attributes,
             SwitchbackWireAttributes = request.SwitchbackWireAttributes
         };
-        if (take > 0)
-        {
-            batch.Exposures = new Exposure[take];
-            Array.Copy(request.Exposures, start, batch.Exposures, 0, take);
-        }
-        if (count > take)
-        {
-            batch.Goals = new GoalAchievement[count - take];
-            Array.Copy(request.Goals, Math.Max(0, start - exposures), batch.Goals, 0, count - take);
-        }
+        if (take > 0) batch.Exposures = request.Exposures.AsSpan(start, take).ToArray();
+        if (count > take) batch.Goals = request.Goals.AsSpan(Math.Max(0, start - exposures), count - take).ToArray();
         return batch;
     }
 }

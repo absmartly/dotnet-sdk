@@ -60,6 +60,11 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         bodies.Should().HaveCount(4);
         bodies[2].Should().Contain("new").And.Contain("user_id").And.NotContain("exp_sb");
         bodies[0].Should().Be(bodies[3]).And.Contain("exp_sb").And.NotContain("user_id");
+        using var retry = JsonDocument.Parse(bodies[3]);
+        var units = retry.RootElement.GetProperty("units");
+        units.GetArrayLength().Should().Be(1);
+        units[0].GetProperty("type").GetString().Should().Be(UnitType);
+        units[0].GetProperty("uid").GetString().Should().Be(UidHash);
         bodies[1].Should().Contain("purchase").And.Contain("user_id").And.NotContain("exp_sb");
         bodies.Should().OnlyContain(body => body.Contains("\"value\":3.0"));
     }

@@ -169,6 +169,65 @@ public class DefaultPublisherRetryTests
         context.PendingCount.Should().Be(0);
     }
 
+    private static IEnumerable<int> Drain(Queue<int> values)
+    {
+        while (values.Count > 0) yield return values.Dequeue();
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SplitPreservesSinglePassGoalValues(bool remote)
+    {
+        var requests = new List<string>();
+        var context = WithCollector(body =>
+        {
+            using var json = JsonDocument.Parse(body);
+            var goals = json.RootElement.GetProperty("goals");
+            requests.Add(goals[0].GetProperty("name").GetString() == "first"
+                ? goals[0].GetProperty("properties").GetProperty("values").GetRawText()
+                : goals[0].GetProperty("name").GetString()!);
+            return Status(remote && requests.Count == 1 ? 413 : 200);
+        });
+        context.Track("first", new Dictionary<string, object> { ["values"] = Drain(new Queue<int>(new[] { 42 })) });
+        context.Track("second", new Dictionary<string, object> { ["text"] = new string('x', remote ? 1 : 9_500_000) });
+        context.Publish();
+        requests.Should().Equal(remote ? new[] { "[42]", "[42]", "second" } : new[] { "[42]", "second" });
+        context.PendingCount.Should().Be(0);
+    }
+
+    [Test]
+    public void SplitPreservesSinglePassSharedAttributes()
+    {
+        var requests = new List<string>();
+        var context = WithCollector(body =>
+        {
+            using var json = JsonDocument.Parse(body);
+            requests.Add(json.RootElement.GetProperty("attributes")[0].GetProperty("value").GetRawText());
+            return Status(requests.Count == 1 ? 413 : 200);
+        });
+        context.SetAttribute("values", Drain(new Queue<int>(new[] { 42 })));
+        context.Track("first", null!);
+        context.Track("second", null!);
+        context.Publish();
+        requests.Should().Equal("[42]", "[42]", "[42]");
+    }
+
+    [Test]
+    public void RetriedGoalKeepsSinglePassValuesAfterIndividualRejection()
+    {
+        var requests = new List<string>();
+        var context = WithCollector(body =>
+        {
+            using var json = JsonDocument.Parse(body);
+            requests.Add(json.RootElement.GetProperty("goals")[0].GetProperty("properties").GetProperty("values").GetRawText());
+            return Status(requests.Count == 1 ? 413 : 200);
+        });
+        context.Track("first", new Dictionary<string, object> { ["values"] = Drain(new Queue<int>(new[] { 42 })) });
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.Close();
+        requests.Should().Equal("[42]", "[42]");
+    }
+
     [Test]
     public void RejectedSingleDoesNotBlockLaterGoalsOrResendEqualAcceptedGoals()
     {
@@ -183,6 +242,12 @@ public class DefaultPublisherRetryTests
         context.Close();
         context.PendingCount.Should().Be(0);
         attempts.Should().Be(4);
+        var tracked = _events.Where(e => e.Type == EventType.Goal).Select(e => e.Data).ToArray();
+        var published = _events.Where(e => e.Type == EventType.Publish)
+            .Select(e => ((PublishEvent)e.Data).Goals.Single()).ToArray();
+        published.Should().HaveCount(2);
+        published[0].Should().BeSameAs(tracked[1]);
+        published[1].Should().BeSameAs(tracked[0]);
     }
 
     [Test]

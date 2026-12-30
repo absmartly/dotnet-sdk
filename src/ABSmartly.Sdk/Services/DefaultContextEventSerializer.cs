@@ -1,6 +1,9 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using ABSmartly.Internal;
 using ABSmartly.Models;
 using ABSmartly.Services.Json;
@@ -10,6 +13,9 @@ namespace ABSmartly.Services;
 
 public class DefaultContextEventSerializer : IContextEventSerializer
 {
+    private static readonly Lazy<JsonSerializerOptions> BatchOptions = new(() => WithSnapshots(false));
+    private static readonly Lazy<JsonSerializerOptions> SwitchbackBatchOptions = new(() => WithSnapshots(true));
+
     private readonly ILogger<DefaultContextEventSerializer> _logger;
 
     public DefaultContextEventSerializer(ILoggerFactory loggerFactory = null)
@@ -23,19 +29,75 @@ public class DefaultContextEventSerializer : IContextEventSerializer
     {
         try
         {
-            var options = publishEvent is { SwitchbackWireAttributes: true }
-                ? SwitchbackAttributePath.PublishOptions.Value
-                : JsonOptionsProvider.Default.SerializerOptions;
-            if (byteLimit == null) return JsonSerializer.SerializeToUtf8Bytes(publishEvent, options);
+            var switchback = publishEvent is { SwitchbackWireAttributes: true };
+            if (byteLimit == null)
+                return JsonSerializer.SerializeToUtf8Bytes(publishEvent, Options(switchback));
 
             using var stream = new LimitedStream(byteLimit.Value);
-            JsonSerializer.Serialize(stream, publishEvent, options);
+            JsonSerializer.Serialize(stream, publishEvent, switchback ? SwitchbackBatchOptions.Value : BatchOptions.Value);
             return stream.ToArray();
         }
         catch (Exception e) when (e is not LimitExceededException)
         {
             _logger?.LogError("{Message}", e.Message);
             return null;
+        }
+    }
+
+    private static JsonSerializerOptions Options(bool switchback) =>
+        switchback ? SwitchbackAttributePath.PublishOptions.Value : JsonOptionsProvider.Default.SerializerOptions;
+
+    private static JsonSerializerOptions WithSnapshots(bool switchback)
+    {
+        var options = Options(switchback);
+        var batch = new JsonSerializerOptions(options);
+        batch.Converters.Add(new SnapshotConverter<IDictionary<string, object>>(options, enclosingDepth: 3));
+        if (!switchback) batch.Converters.Add(new SnapshotConverter<Models.Attribute[]>(options, enclosingDepth: 1));
+        return batch;
+    }
+
+    internal static void ReleaseSnapshots(GoalAchievement[] goals)
+    {
+        if (goals == null) return;
+        foreach (var goal in goals)
+            if (goal.Properties != null) SnapshotConverter<IDictionary<string, object>>.Snapshots.Remove(goal.Properties);
+    }
+
+    private sealed class SnapshotConverter<T> : JsonConverter<T> where T : class
+    {
+        internal static readonly ConditionalWeakTable<T, byte[]> Snapshots = new();
+        private readonly JsonSerializerOptions _options;
+
+        internal SnapshotConverter(JsonSerializerOptions options, int enclosingDepth)
+        {
+            _options = new JsonSerializerOptions(options)
+            {
+                MaxDepth = (options.MaxDepth == 0 ? 64 : options.MaxDepth) - enclosingDepth
+            };
+        }
+
+        public override T Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
+        {
+            var bytes = Snapshots.GetValue(value, Snapshot);
+            if (bytes.Length == 0) throw new LimitExceededException();
+            writer.WriteRawValue(bytes, skipInputValidation: true);
+        }
+
+        private byte[] Snapshot(T value)
+        {
+            using var stream = new LimitedStream(PublishBatches.MaxBytes);
+            try
+            {
+                JsonSerializer.Serialize(stream, value, _options);
+                return stream.ToArray();
+            }
+            catch (LimitExceededException)
+            {
+                return Array.Empty<byte>();
+            }
         }
     }
 
