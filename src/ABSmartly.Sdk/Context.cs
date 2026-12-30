@@ -152,6 +152,7 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
     private readonly Dictionary<string, long> _clusterRootReadAt = new(StringComparer.Ordinal);
 
     private volatile int _pendingCount;
+    private long _publishSequence;
     private int _refreshing;
     private volatile int _attrsSeq;
     private volatile CancellationTokenSource _refreshTimer;
@@ -704,11 +705,12 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
                     Uid = Encoding.ASCII.GetString(GetUnitHash(kv.Key, kv.Value))
                 }).ToArray();
                 var publishedAt = PublishedAt(exposures, achievements);
-                requests = SplitForPublish(exposures, achievements, units);
+                var flush = Interlocked.Increment(ref _publishSequence);
+                requests = SplitForPublish(exposures, achievements, units, flush);
 
                 _publishScope.Value = new PublishScope(inFlight.Task, _publishScope.Value);
                 var service = (_eventHandler as DefaultContextPublisher)?.BatchService;
-                var batches = service == null ? null : new PublishBatches(service, delivered);
+                var batches = service == null ? null : new PublishBatches(service, delivered, flush);
                 for (var i = 0; i < requests.Length; i++)
                 {
                     var request = requests[i];
@@ -793,17 +795,31 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
     }
 
     private (int UnitCount, Exposure[] Exposures, GoalAchievement[] Goals)[] SplitForPublish(
-        Exposure[] exposures, GoalAchievement[] goals, Unit[] units)
+        Exposure[] exposures, GoalAchievement[] goals, Unit[] units, long currentFlush)
     {
-        if (exposures?.Any(e => e.SizeRejections > 0) != true && goals?.Any(g => g.SizeRejections > 0) != true)
+        if (exposures?.Any(e => e.LastSizeRejectionFlush > 0) != true &&
+            goals?.Any(g => g.LastSizeRejectionFlush > 0) != true)
             return SplitByServingUnits(exposures, goals, units);
 
-        var byExposure = (exposures ?? Array.Empty<Exposure>()).ToLookup(e => e.SizeRejections);
-        var byGoal = (goals ?? Array.Empty<GoalAchievement>()).ToLookup(g => g.SizeRejections);
-        var levels = byExposure.Select(g => g.Key).Union(byGoal.Select(g => g.Key)).OrderBy(n => n);
-        return levels.SelectMany(level => SplitByServingUnits(
-            byExposure.Contains(level) ? byExposure[level].ToArray() : null,
-            byGoal.Contains(level) ? byGoal[level].ToArray() : null, units)).ToArray();
+        exposures ??= Array.Empty<Exposure>();
+        goals ??= Array.Empty<GoalAchievement>();
+        var oldest = exposures.Select(e => e.LastSizeRejectionFlush).Concat(goals.Select(g => g.LastSizeRejectionFlush))
+            .Where(flush => flush > 0).Min();
+        Exposure overdueExposure = null;
+        GoalAchievement overdueGoal = null;
+        if (oldest < currentFlush - 1 &&
+            (exposures.Any(e => e.LastSizeRejectionFlush == 0) || goals.Any(g => g.LastSizeRejectionFlush == 0)))
+        {
+            overdueExposure = exposures.FirstOrDefault(e => e.LastSizeRejectionFlush == oldest);
+            if (overdueExposure == null) overdueGoal = goals.First(g => g.LastSizeRejectionFlush == oldest);
+        }
+
+        var byExposure = exposures.ToLookup(e => ReferenceEquals(e, overdueExposure) ? -1 : e.LastSizeRejectionFlush);
+        var byGoal = goals.ToLookup(g => ReferenceEquals(g, overdueGoal) ? -1 : g.LastSizeRejectionFlush);
+        var flushes = byExposure.Select(g => g.Key).Union(byGoal.Select(g => g.Key)).OrderBy(n => n);
+        return flushes.SelectMany(flush => SplitByServingUnits(
+            byExposure.Contains(flush) ? byExposure[flush].ToArray() : null,
+            byGoal.Contains(flush) ? byGoal[flush].ToArray() : null, units)).ToArray();
     }
 
     // The Collector replays a switchback exposure's cluster from the request's units. A switchback

@@ -216,6 +216,70 @@ public class DefaultPublisherRetryTests
         context.PendingCount.Should().Be(0);
     }
 
+    [TestCase(1)]
+    [TestCase(2)]
+    public void RecoveredGoalGetsARetryWhileNewGoalsKeepFailing(int rejectedPerFlush)
+    {
+        var accepted = new List<string>();
+        var attempts = 0;
+        var limit = 100;
+        var context = WithCollector(body =>
+        {
+            attempts++;
+            if (body.Length > limit) return Status(413);
+            accepted.AddRange(Names(body));
+            return Status(200);
+        });
+        var large = new Dictionary<string, object> { ["payload"] = new string('x', 600) };
+        context.Track("bad", large);
+        context.Track("recovered", null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(2);
+
+        limit = 500;
+        for (var i = 0; i < 4; i++)
+        {
+            attempts = 0;
+            context.Track($"fresh{i}", null!);
+            for (var j = 0; j < rejectedPerFlush; j++) context.Track($"bad{i}_{j}", large);
+            FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+            attempts.Should().BeLessOrEqualTo(33);
+        }
+        accepted.Should().BeEquivalentTo("recovered", "fresh0", "fresh1", "fresh2", "fresh3");
+        context.PendingCount.Should().Be(1 + 4 * rejectedPerFlush);
+
+        limit = 10000;
+        context.Close();
+        accepted.Should().HaveCount(6 + 4 * rejectedPerFlush).And.OnlyHaveUniqueItems();
+        context.PendingCount.Should().Be(0);
+    }
+
+    [Test]
+    public void RecoveredGoalGetsARetryPastTwoRejectedExposures()
+    {
+        var accepted = new List<string>();
+        var recover = false;
+        var context = WithCollector(body =>
+        {
+            var names = Names(body);
+            if (!recover || names.Any(name => name != "goal")) return Status(413);
+            accepted.AddRange(names);
+            return Status(200);
+        });
+        context.Track("goal", null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.GetTreatment("exp_test_ab");
+        context.GetTreatment("exp_test_abc");
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(3);
+
+        recover = true;
+        for (var i = 0; i < 3; i++)
+            FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        accepted.Should().Equal("goal");
+        context.PendingCount.Should().Be(2);
+    }
+
     [Test]
     public void AlternatingRejectionsHaveOneRetryBudgetAndKeepAllUnconfirmedGoals()
     {

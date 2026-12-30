@@ -23,15 +23,17 @@ internal sealed class PublishBatches
     private const int MaxAttemptsAfter413 = 32;
     private readonly ABSmartlyService _service;
     private readonly List<PublishEvent> _delivered;
+    private readonly long _flush;
 
     private int? _attemptsLeft;
     private int _rejected;
     internal InvalidOperationException Failure { get; private set; }
 
-    internal PublishBatches(ABSmartlyService service, List<PublishEvent> delivered)
+    internal PublishBatches(ABSmartlyService service, List<PublishEvent> delivered, long flush)
     {
         _service = service;
         _delivered = delivered;
+        _flush = flush;
     }
 
     internal async Task<bool> PublishAsync(PublishEvent request)
@@ -79,8 +81,8 @@ internal sealed class PublishBatches
                     ? new InvalidOperationException("Publish failed: a single event and its metadata exceed 10 MiB.")
                     : DefaultContextPublisher.PublishFailure();
                 if (result == PublishResult.TooLarge && !failed && total > 1 && !MetadataFits(request)) return false;
-                if (start < exposureCount) request.Exposures[start].SizeRejections++;
-                else request.Goals[start - exposureCount].SizeRejections++;
+                if (start < exposureCount) request.Exposures[start].LastSizeRejectionFlush = _flush;
+                else request.Goals[start - exposureCount].LastSizeRejectionFlush = _flush;
                 if (result == PublishResult.RejectedSize)
                 {
                     if (++_rejected >= 2) throw Failure;
