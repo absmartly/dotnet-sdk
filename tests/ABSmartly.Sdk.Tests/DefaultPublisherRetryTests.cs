@@ -195,15 +195,17 @@ public class DefaultPublisherRetryTests
         context.PendingCount.Should().Be(0);
     }
 
+    private void UseSwitchbackData()
+    {
+        using var stream = GetType().Assembly.GetManifestResourceStream("ABSmartly.Sdk.Tests.Resources.switchback_context.json")!;
+        _data = new DefaultContextDataDeserializer().Deserialize(stream);
+    }
+
     [TestCase(false)]
     [TestCase(true)]
     public void SplitPreservesSinglePassSharedAttributes(bool switchback)
     {
-        if (switchback)
-        {
-            using var stream = GetType().Assembly.GetManifestResourceStream("ABSmartly.Sdk.Tests.Resources.switchback_context.json")!;
-            _data = new DefaultContextDataDeserializer().Deserialize(stream);
-        }
+        if (switchback) UseSwitchbackData();
         var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
         config.SetAttribute("values", Drain(new Queue<int>(new[] { 42 })));
         var requests = new List<string>();
@@ -217,6 +219,64 @@ public class DefaultPublisherRetryTests
         context.Track("second", null!);
         context.Publish();
         requests.Should().Equal("[42]", "[42]", "[42]");
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void FreshAndDeferredGoalsShareUnchangedAttributesWithinOneFlush(bool update, bool switchback)
+    {
+        if (switchback) UseSwitchbackData();
+        var requests = new List<string>();
+        Context context = null!;
+        context = WithCollector(body =>
+        {
+            using var json = JsonDocument.Parse(body);
+            var attributes = json.RootElement.TryGetProperty("attributes", out var array)
+                ? string.Join(",", array.EnumerateArray().Select(a => a.GetProperty("name").GetString() + a.GetProperty("value").GetRawText()))
+                : "";
+            requests.Add(Names(body).Single() + ":" + attributes);
+            if (update && requests.Count == 2) context.SetAttribute("values", new[] { 43.0 });
+            return Status(requests.Count == 1 ? 413 : 200);
+        });
+        context.Track("old", null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(1);
+
+        var queue = new Queue<int>(new[] { 42 });
+        context.SetAttribute("values", Drain(queue));
+        context.Track("fresh", null!);
+        context.Publish();
+        var appended = switchback ? ",values[43.0]" : update ? ",values[43]" : "";
+        requests.Should().Equal("old:", "fresh:values[42]", "old:values[42]" + appended);
+        context.PendingCount.Should().Be(0);
+
+        queue.Enqueue(44);
+        context.Track("next", null!);
+        context.Publish();
+        requests.Should().HaveCount(4);
+        requests.Last().Should().Be((switchback ? "next:values[42]" : "next:values[44]") + appended);
+        context.PendingCount.Should().Be(0);
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void TypedDictionaryAtMaximumDepthReachesCollector(bool goal)
+    {
+        object value = new Dictionary<string, int> { ["key"] = 42 };
+        for (var i = 0; i < (goal ? 59 : 60); i++) value = new object[] { value };
+        var requests = new List<byte[]>();
+        var context = WithCollector(body =>
+        {
+            requests.Add(body);
+            return Status(200);
+        });
+        if (!goal) context.SetAttribute("nested", value);
+        context.Track("deep", goal ? new Dictionary<string, object> { ["nested"] = value } : null!);
+        context.Publish();
+        var published = (PublishEvent)_events.Single(e => e.Type == EventType.Publish).Data;
+        requests.Single().Should().Equal(new DefaultContextEventSerializer().Serialize(published));
+        context.PendingCount.Should().Be(0);
     }
 
     [Test]

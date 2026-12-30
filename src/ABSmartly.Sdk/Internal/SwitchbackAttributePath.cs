@@ -310,12 +310,8 @@ internal sealed class SwitchbackAttributePath
         return options;
     }
 
-    private sealed class WireAttributeConverter : JsonConverter<Models.Attribute>
+    private sealed class WireAttributeConverter(JsonSerializerOptions wireOptions) : JsonConverter<Models.Attribute>
     {
-        private readonly JsonSerializerOptions _wireOptions;
-
-        internal WireAttributeConverter(JsonSerializerOptions wireOptions) => _wireOptions = wireOptions;
-
         public override Models.Attribute Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
             throw new NotSupportedException();
 
@@ -328,7 +324,7 @@ internal sealed class SwitchbackAttributePath
             {
                 writer.WritePropertyName(naming.ConvertName(nameof(Models.Attribute.Value)));
                 if (value.WireValue is JsonElement frozen) frozen.WriteTo(writer);
-                else JsonSerializer.Serialize(writer, value.Value, _wireOptions);
+                else JsonSerializer.Serialize(writer, value.Value, wireOptions);
             }
 
             writer.WriteNumber(naming.ConvertName(nameof(Models.Attribute.SetAt)), value.SetAt);

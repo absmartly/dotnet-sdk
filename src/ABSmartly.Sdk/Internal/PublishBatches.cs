@@ -15,26 +15,16 @@ internal enum PublishResult
     RejectedSize
 }
 
-internal sealed class PublishBatches
+internal sealed class PublishBatches(ABSmartlyService service, List<PublishEvent> delivered, long flush)
 {
     private const int TargetBytes = 9 * 1024 * 1024;
     internal const int MaxBytes = 10 * 1024 * 1024;
     private const int TargetMessages = 9000;
     private const int MaxAttemptsAfter413 = 32;
-    private readonly ABSmartlyService _service;
-    private readonly List<PublishEvent> _delivered;
-    private readonly long _flush;
-
+    private readonly DefaultContextEventSerializer.BatchOptions _options = new();
     private int? _attemptsLeft;
     private int _rejected;
     internal InvalidOperationException Failure { get; private set; }
-
-    internal PublishBatches(ABSmartlyService service, List<PublishEvent> delivered, long flush)
-    {
-        _service = service;
-        _delivered = delivered;
-        _flush = flush;
-    }
 
     internal async Task<bool> PublishAsync(PublishEvent request)
     {
@@ -51,7 +41,7 @@ internal sealed class PublishBatches
             if (_attemptsLeft == 0) throw DefaultContextPublisher.PublishFailure();
             var count = Math.Min(batchLimit, total - start);
             var batch = count == total ? request : Slice(request, start, count);
-            var result = await _service.PublishCoreAsync(batch, count == 1 ? MaxBytes : TargetBytes)
+            var result = await service.PublishCoreAsync(batch, count == 1 ? MaxBytes : TargetBytes, _options)
                 .ConfigureUnboundContinuation();
 
             if (result == PublishResult.Failed) throw DefaultContextPublisher.PublishFailure();
@@ -60,7 +50,7 @@ internal sealed class PublishBatches
             if (result == PublishResult.Accepted)
             {
                 DefaultContextEventSerializer.ReleaseSnapshots(batch.Goals);
-                _delivered.Add(batch);
+                delivered.Add(batch);
                 if (batch != request)
                 {
                     if (batch.Exposures != null) Array.Clear(request.Exposures, start, batch.Exposures.Length);
@@ -82,8 +72,8 @@ internal sealed class PublishBatches
                     ? new InvalidOperationException("Publish failed: a single event and its metadata exceed 10 MiB.")
                     : DefaultContextPublisher.PublishFailure();
                 if (result == PublishResult.TooLarge && !failed && total > 1 && !MetadataFits(request)) return false;
-                if (start < exposureCount) request.Exposures[start].LastSizeRejectionFlush = _flush;
-                else request.Goals[start - exposureCount].LastSizeRejectionFlush = _flush;
+                if (start < exposureCount) request.Exposures[start].LastSizeRejectionFlush = flush;
+                else request.Goals[start - exposureCount].LastSizeRejectionFlush = flush;
                 if (result == PublishResult.RejectedSize && ++_rejected >= 2) throw Failure;
                 batchLimit = result == PublishResult.RejectedSize ? 1 : remoteLimit;
                 failed = true;
@@ -94,11 +84,11 @@ internal sealed class PublishBatches
         return !failed;
     }
 
-    private static bool MetadataFits(PublishEvent request)
+    private bool MetadataFits(PublishEvent request)
     {
         try
         {
-            return new DefaultContextEventSerializer().Serialize(Slice(request, 0, 0), MaxBytes - 1) != null;
+            return new DefaultContextEventSerializer().Serialize(Slice(request, 0, 0), MaxBytes - 1, _options) != null;
         }
         catch (DefaultContextEventSerializer.LimitExceededException)
         {

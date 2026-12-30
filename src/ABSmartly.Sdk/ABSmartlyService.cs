@@ -152,9 +152,10 @@ public class ABSmartlyService : IABSmartlyServiceClient
     internal bool UsesDefaultSerializer => _eventSerializer.GetType() == typeof(DefaultContextEventSerializer);
 
     public async Task<bool> PublishAsync(PublishEvent publishEvent) =>
-        await PublishCoreAsync(publishEvent, null).ConfigureUnboundContinuation() == PublishResult.Accepted;
+        await PublishCoreAsync(publishEvent, null, null).ConfigureUnboundContinuation() == PublishResult.Accepted;
 
-    internal async Task<PublishResult> PublishCoreAsync(PublishEvent publishEvent, int? byteLimit)
+    internal async Task<PublishResult> PublishCoreAsync(PublishEvent publishEvent, int? byteLimit,
+        DefaultContextEventSerializer.BatchOptions batch)
     {
         try
         {
@@ -163,7 +164,7 @@ public class ABSmartlyService : IABSmartlyServiceClient
 
             var serializedEvent = byteLimit == null
                 ? _eventSerializer.Serialize(publishEvent)
-                : ((DefaultContextEventSerializer)_eventSerializer).Serialize(publishEvent, byteLimit);
+                : ((DefaultContextEventSerializer)_eventSerializer).Serialize(publishEvent, byteLimit, batch);
             if (serializedEvent == null)
             {
                 var message = "Event serializer returned null";
