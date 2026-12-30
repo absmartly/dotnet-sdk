@@ -20,9 +20,11 @@ internal sealed class PublishBatches
     private const int TargetBytes = 9 * 1024 * 1024;
     private const int MaxBytes = 10 * 1024 * 1024;
     private const int TargetMessages = 9000;
+    private const int MaxAttemptsAfter413 = 32;
     private readonly ABSmartlyService _service;
     private readonly List<PublishEvent> _delivered;
 
+    private int? _attemptsLeft;
     private int _rejected;
     internal InvalidOperationException Failure { get; private set; }
 
@@ -44,12 +46,15 @@ internal sealed class PublishBatches
 
         while (start < total)
         {
+            if (_attemptsLeft == 0) throw DefaultContextPublisher.PublishFailure();
             var count = Math.Min(batchLimit, total - start);
             var batch = count == total ? request : Slice(request, start, count);
             var result = await _service.PublishCoreAsync(batch, count == 1 ? MaxBytes : TargetBytes)
                 .ConfigureUnboundContinuation();
 
             if (result == PublishResult.Failed) throw DefaultContextPublisher.PublishFailure();
+            if (result != PublishResult.TooLarge) _attemptsLeft--;
+            if (result == PublishResult.RejectedSize) _attemptsLeft ??= MaxAttemptsAfter413;
             if (result == PublishResult.Accepted)
             {
                 _delivered.Add(batch);
@@ -73,6 +78,9 @@ internal sealed class PublishBatches
                 Failure ??= result == PublishResult.TooLarge
                     ? new InvalidOperationException("Publish failed: a single event and its metadata exceed 10 MiB.")
                     : DefaultContextPublisher.PublishFailure();
+                if (result == PublishResult.TooLarge && !failed && total > 1 && !MetadataFits(request)) return false;
+                if (start < exposureCount) request.Exposures[start].SizeRejections++;
+                else request.Goals[start - exposureCount].SizeRejections++;
                 if (result == PublishResult.RejectedSize)
                 {
                     if (++_rejected >= 2) throw Failure;
@@ -80,7 +88,6 @@ internal sealed class PublishBatches
                 }
                 else
                 {
-                    if (!failed && total > 1 && !MetadataFits(request)) return false;
                     batchLimit = remoteLimit;
                 }
                 failed = true;

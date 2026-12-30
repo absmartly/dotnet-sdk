@@ -49,7 +49,10 @@ public class DefaultPublisherRetryTests
             factory, Mock.Of<IContextDataDeserializer>(), serializer ?? _serializer.Object);
         var logger = new Mock<IContextEventLogger>();
         logger.Setup(x => x.HandleEvent(It.IsAny<IContext>(), It.IsAny<EventType>(), It.IsAny<object>()))
-            .Callback<IContext, EventType, object>((_, t, e) => _events.Add((t, e)));
+            .Callback<IContext, EventType, object>((_, t, e) =>
+            {
+                lock (_events) _events.Add((t, e));
+            });
         var config = new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
         config.SetUnit("session_id", "e791e240fcd3df7d238cfc285f475e8152fcc0ec");
         return Context.CreateWithData(config, _data, Clock.Fixed(1_620_000_000_000L), Mock.Of<IContextDataProvider>(),
@@ -75,8 +78,9 @@ public class DefaultPublisherRetryTests
             .Select(item => item.GetProperty("name").GetString()!).ToArray();
     }
 
-    [Test]
-    public async Task OutageRecoveryDrainsEscapedJsonWithinTheWireLimit()
+    [TestCase('é', 616_666)]
+    [TestCase('x', 3_700_000)]
+    public async Task OutageRecoveryDrainsJsonWithinTheWireLimit(char value, int length)
     {
         var requests = new List<(int Bytes, int Goals)>();
         var context = WithCollector(body =>
@@ -84,7 +88,7 @@ public class DefaultPublisherRetryTests
             requests.Add((body.Length, Names(body).Length));
             return Status(body.Length > 10 * 1024 * 1024 ? 413 : requests.Count <= 3 ? 401 : 200);
         });
-        var properties = new Dictionary<string, object> { ["payload"] = new string('é', 616_666) };
+        var properties = new Dictionary<string, object> { ["payload"] = new string(value, length) };
         for (var i = 1; i <= 3; i++)
         {
             context.Track($"goal{i}", properties);
@@ -93,14 +97,16 @@ public class DefaultPublisherRetryTests
         }
 
         context.Track("goal4", properties);
-        TestContext.WriteLine(string.Join(", ", requests));
+        await context.PublishAsync();
+        context.PendingCount.Should().Be(0);
+        context.Track("goal5", properties);
         await context.PublishAsync();
         TestContext.WriteLine(string.Join(", ", requests));
         context.PendingCount.Should().Be(0);
-        requests.Select(r => r.Goals).Should().Equal(1, 2, 2, 2, 2);
+        requests.Select(r => r.Goals).Should().Equal(1, 2, 2, 2, 2, 1);
         requests.Max(r => r.Bytes).Should().BeLessOrEqualTo(9 * 1024 * 1024);
         _events.Where(e => e.Type == EventType.Publish).SelectMany(e => ((PublishEvent)e.Data).Goals)
-            .Select(g => g.Name).Should().Equal("goal1", "goal2", "goal3", "goal4");
+            .Select(g => g.Name).Should().Equal("goal1", "goal2", "goal3", "goal4", "goal5");
     }
 
     [Test]
@@ -127,26 +133,37 @@ public class DefaultPublisherRetryTests
         context.PendingCount.Should().Be(0);
     }
 
-    [Test]
-    public async Task After413AndPartialSuccessOnlyUnconfirmedEventsPrecedeConcurrentTracking()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task After413AndPartialSuccessOnlyUnconfirmedEventsPrecedeConcurrentTracking(bool overlapClose)
     {
         var requests = new List<string[]>();
         var gate = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         var context = WithCollector(body =>
         {
             requests.Add(Names(body));
-            return requests.Count switch { 1 => Status(413), 3 => gate.Task, _ => Status(200) };
+            if (requests.Count == 1)
+                return Task.FromResult(new HttpResponseMessage((HttpStatusCode)413)
+                {
+                    Content = new StringContent("<html>Payload Too Large</html>")
+                });
+            return requests.Count == 3 ? gate.Task : Status(200);
         });
         context.GetTreatment("exp_test_ab");
         foreach (var name in new[] { "first", "second", "third" }) context.Track(name, null!);
 
         var publish = context.PublishAsync();
         context.Track("during", null!);
+        var close = overlapClose ? context.FinalizeAsync() : null;
+        close?.IsCompleted.Should().BeFalse();
         gate.SetResult(await Status(401));
         await FluentActions.Awaiting(() => publish).Should().ThrowAsync<InvalidOperationException>();
-        context.PendingCount.Should().Be(3);
-        PublishOutcomes().Should().Equal(EventType.Publish, EventType.Error);
-        await context.FinalizeAsync();
+        if (close == null)
+        {
+            context.PendingCount.Should().Be(3);
+            PublishOutcomes().Should().Equal(EventType.Publish, EventType.Error);
+        }
+        await (close ?? context.FinalizeAsync());
         requests.Select(r => string.Join(",", r)).Should().Equal(
             "exp_test_ab,first,second,third", "exp_test_ab,first", "second,third", "second,third,during");
         context.PendingCount.Should().Be(0);
@@ -166,6 +183,62 @@ public class DefaultPublisherRetryTests
         context.Close();
         context.PendingCount.Should().Be(0);
         attempts.Should().Be(4);
+    }
+
+    [Test]
+    public void TwoRejectedEventsGiveWayToUntriedEventsOnTheNextFlush()
+    {
+        var accepted = new List<string>();
+        var reject = true;
+        var context = WithCollector(body =>
+        {
+            var names = Names(body);
+            if (reject && names.Any(name => name.StartsWith("bad"))) return Status(413);
+            accepted.AddRange(names);
+            return Status(200);
+        });
+        foreach (var name in new[] { "bad1", "bad2", "good1", "good2" }) context.Track(name, null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        context.PendingCount.Should().Be(4);
+
+        context.Track("new", null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        accepted.Should().Equal("good1", "good2", "new");
+        context.PendingCount.Should().Be(2);
+
+        context.Track("last", null!);
+        FluentActions.Invoking(context.Close).Should().Throw<InvalidOperationException>();
+        accepted.Should().Equal("good1", "good2", "new", "last");
+        context.PendingCount.Should().Be(2);
+        reject = false;
+        context.Close();
+        accepted.Should().Equal("good1", "good2", "new", "last", "bad1", "bad2");
+        context.PendingCount.Should().Be(0);
+    }
+
+    [Test]
+    public void AlternatingRejectionsHaveOneRetryBudgetAndKeepAllUnconfirmedGoals()
+    {
+        var attempts = 0;
+        var reject = true;
+        var accepted = new List<int>();
+        var context = WithCollector(body =>
+        {
+            attempts++;
+            var ids = Names(body).Select(int.Parse).ToArray();
+            if (reject && ids.Any(id => id % 2 == 0)) return Status(413);
+            accepted.AddRange(ids);
+            return Status(200);
+        });
+        for (var i = 0; i < 100; i++) context.Track(i.ToString(), null!);
+        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        attempts.Should().Be(33);
+        accepted.Should().NotBeEmpty().And.OnlyContain(id => id % 2 != 0);
+        context.PendingCount.Should().Be(100 - accepted.Count);
+        reject = false;
+        context.Close();
+        accepted.OrderBy(id => id).Should().Equal(Enumerable.Range(0, 100));
+        context.PendingCount.Should().Be(0);
     }
 
     [Test]

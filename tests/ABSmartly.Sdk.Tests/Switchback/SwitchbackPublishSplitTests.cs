@@ -55,9 +55,11 @@ public class SwitchbackPublishSplitTests : SwitchbackTestBase
         context.Track("purchase", null!);
         FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
         context.PendingCount.Should().Be(1);
+        context.Track("new", null!);
         context.Close();
-        bodies.Should().HaveCount(3);
-        bodies[0].Should().Be(bodies[2]).And.Contain("exp_sb").And.NotContain("user_id");
+        bodies.Should().HaveCount(4);
+        bodies[2].Should().Contain("new").And.Contain("user_id").And.NotContain("exp_sb");
+        bodies[0].Should().Be(bodies[3]).And.Contain("exp_sb").And.NotContain("user_id");
         bodies[1].Should().Contain("purchase").And.Contain("user_id").And.NotContain("exp_sb");
         bodies.Should().OnlyContain(body => body.Contains("\"value\":3.0"));
     }

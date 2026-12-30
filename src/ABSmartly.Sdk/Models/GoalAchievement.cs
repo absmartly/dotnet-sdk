@@ -11,6 +11,8 @@ public class GoalAchievement
     public long AchievedAt { get; set; }
     public IDictionary<string, object> Properties { get; set; }
 
+    internal int SizeRejections { get; set; }
+
     private string DebugView => $"GoalAchievement{{name={Name}, achievedAt={AchievedAt}, properties={Properties}}}";
 
     public override string ToString()

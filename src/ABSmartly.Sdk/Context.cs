@@ -704,7 +704,7 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
                     Uid = Encoding.ASCII.GetString(GetUnitHash(kv.Key, kv.Value))
                 }).ToArray();
                 var publishedAt = PublishedAt(exposures, achievements);
-                requests = SplitByServingUnits(exposures, achievements, units);
+                requests = SplitForPublish(exposures, achievements, units);
 
                 _publishScope.Value = new PublishScope(inFlight.Task, _publishScope.Value);
                 var service = (_eventHandler as DefaultContextPublisher)?.BatchService;
@@ -790,6 +790,20 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
             foreach (var goal in goals)
                 if (goal.AchievedAt > publishedAt) publishedAt = goal.AchievedAt;
         return publishedAt;
+    }
+
+    private (int UnitCount, Exposure[] Exposures, GoalAchievement[] Goals)[] SplitForPublish(
+        Exposure[] exposures, GoalAchievement[] goals, Unit[] units)
+    {
+        if (exposures?.Any(e => e.SizeRejections > 0) != true && goals?.Any(g => g.SizeRejections > 0) != true)
+            return SplitByServingUnits(exposures, goals, units);
+
+        var byExposure = (exposures ?? Array.Empty<Exposure>()).ToLookup(e => e.SizeRejections);
+        var byGoal = (goals ?? Array.Empty<GoalAchievement>()).ToLookup(g => g.SizeRejections);
+        var levels = byExposure.Select(g => g.Key).Union(byGoal.Select(g => g.Key)).OrderBy(n => n);
+        return levels.SelectMany(level => SplitByServingUnits(
+            byExposure.Contains(level) ? byExposure[level].ToArray() : null,
+            byGoal.Contains(level) ? byGoal[level].ToArray() : null, units)).ToArray();
     }
 
     // The Collector replays a switchback exposure's cluster from the request's units. A switchback
