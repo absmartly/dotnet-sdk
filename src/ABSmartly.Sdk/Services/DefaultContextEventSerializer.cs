@@ -45,28 +45,30 @@ public class DefaultContextEventSerializer : IContextEventSerializer
 
     internal sealed class BatchOptions
     {
-        private static readonly Lazy<JsonSerializerOptions> WithoutAttributes = new(() => Create(false, false));
+        private static readonly Lazy<JsonSerializerOptions> WithoutAttributes = new(() => Create(false, null));
+        private ConditionalWeakTable<Models.Attribute, byte[]> _attributes;
         private JsonSerializerOptions _regular;
         private JsonSerializerOptions _switchback;
 
         internal JsonSerializerOptions For(PublishEvent request)
         {
-            if (request.SwitchbackWireAttributes) return _switchback ??= Create(true, true);
-            return request.Attributes == null ? WithoutAttributes.Value : _regular ??= Create(false, true);
+            if (request.Attributes == null && !request.SwitchbackWireAttributes) return WithoutAttributes.Value;
+            _attributes ??= new();
+            if (request.SwitchbackWireAttributes) return _switchback ??= Create(true, _attributes);
+            return _regular ??= Create(false, _attributes);
         }
 
-        private static JsonSerializerOptions Create(bool switchback, bool attributes)
+        private static JsonSerializerOptions Create(bool switchback, ConditionalWeakTable<Models.Attribute, byte[]> attributes)
         {
             var options = Options(switchback);
             var batch = new JsonSerializerOptions(options);
             batch.Converters.Add(new SnapshotConverter<IDictionary<string, object>>(NestedOptions(options, 3), GoalSnapshots));
-            if (attributes)
-            {
-                var wire = switchback
-                    ? SwitchbackAttributePath.PublishOptionsFor(NestedOptions(SwitchbackAttributePath.WireOptions.Value, 2))
-                    : options;
-                batch.Converters.Insert(0, new SnapshotConverter<Models.Attribute>(NestedOptions(wire, 2), new()));
-            }
+            if (attributes == null) return batch;
+
+            var wire = switchback
+                ? SwitchbackAttributePath.PublishOptionsFor(NestedOptions(SwitchbackAttributePath.WireOptions.Value, 2))
+                : options;
+            batch.Converters.Insert(0, new SnapshotConverter<Models.Attribute>(NestedOptions(wire, 2), attributes));
             return batch;
         }
     }

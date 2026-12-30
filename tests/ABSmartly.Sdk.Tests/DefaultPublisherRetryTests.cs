@@ -12,6 +12,7 @@ namespace ABSmartly.Sdk.Tests;
 public class DefaultPublisherRetryTests
 {
     private ContextData _data = null!;
+    private Mock<IContextDataProvider> _dataProvider = null!;
     private Mock<IABsmartlyHttpClient> _httpClient = null!;
     private Mock<IContextEventSerializer> _serializer = null!;
     private Queue<Func<Task<HttpResponseMessage>>> _responses = null!;
@@ -25,6 +26,7 @@ public class DefaultPublisherRetryTests
             GetType().Assembly.GetManifestResourceStream("ABSmartly.Sdk.Tests.Resources.context.json")!;
         _data = new DefaultContextDataDeserializer().Deserialize(stream);
 
+        _dataProvider = new Mock<IContextDataProvider>();
         _responses = new Queue<Func<Task<HttpResponseMessage>>>();
         _sent = new List<PublishEvent>();
         _events = new List<(EventType, object)>();
@@ -55,7 +57,7 @@ public class DefaultPublisherRetryTests
             });
         config ??= new ContextConfig { PublishDelay = TimeSpan.FromMinutes(10) };
         config.SetUnit("session_id", "e791e240fcd3df7d238cfc285f475e8152fcc0ec");
-        return Context.CreateWithData(config, _data, Clock.Fixed(1_620_000_000_000L), Mock.Of<IContextDataProvider>(),
+        return Context.CreateWithData(config, _data, Clock.Fixed(1_620_000_000_000L), _dataProvider.Object,
             new DefaultContextPublisher(service), logger.Object, new DefaultVariableParser(),
             new AudienceMatcher(new DefaultAudienceDeserializer()), null);
     }
@@ -221,39 +223,56 @@ public class DefaultPublisherRetryTests
         requests.Should().Equal("[42]", "[42]", "[42]");
     }
 
-    [TestCase(false, false)]
-    [TestCase(true, false)]
-    [TestCase(true, true)]
-    public void FreshAndDeferredGoalsShareUnchangedAttributesWithinOneFlush(bool update, bool switchback)
+    [TestCase(false, false, false)]
+    [TestCase(true, false, false)]
+    [TestCase(true, true, false)]
+    [TestCase(false, false, true)]
+    [TestCase(true, false, true)]
+    public async Task FreshAndDeferredGoalsShareUnchangedAttributesWithinOneFlush(bool update, bool switchback, bool refresh)
     {
         if (switchback) UseSwitchbackData();
         var requests = new List<string>();
-        Context context = null!;
-        context = WithCollector(body =>
+        var fresh = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var context = WithCollector(body =>
         {
             using var json = JsonDocument.Parse(body);
             var attributes = json.RootElement.TryGetProperty("attributes", out var array)
                 ? string.Join(",", array.EnumerateArray().Select(a => a.GetProperty("name").GetString() + a.GetProperty("value").GetRawText()))
                 : "";
-            requests.Add(Names(body).Single() + ":" + attributes);
-            if (update && requests.Count == 2) context.SetAttribute("values", new[] { 43.0 });
-            return Status(requests.Count == 1 ? 413 : 200);
+            var goal = json.RootElement.GetProperty("goals").EnumerateArray().Single();
+            requests.Add(goal.GetProperty("name").GetString() + ":" + attributes);
+            return requests.Count == 2 ? fresh.Task : Status(requests.Count == 1 ? 413 : 200);
         });
         context.Track("old", null!);
-        FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        await FluentActions.Awaiting(context.PublishAsync).Should().ThrowAsync<InvalidOperationException>();
         context.PendingCount.Should().Be(1);
 
         var queue = new Queue<int>(new[] { 42 });
         context.SetAttribute("values", Drain(queue));
         context.Track("fresh", null!);
-        context.Publish();
-        var appended = switchback ? ",values[43.0]" : update ? ",values[43]" : "";
+        var publish = context.PublishAsync();
+        requests.Should().Equal("old:", "fresh:values[42]");
+        if (refresh)
+        {
+            UseSwitchbackData();
+            _dataProvider.Setup(x => x.GetContextDataAsync()).ReturnsAsync(_data);
+            await context.RefreshAsync();
+        }
+        if (update)
+        {
+            context.SetAttribute("values", new[] { 43.0 });
+            context.SetAttribute("added", 3.0);
+        }
+        fresh.SetResult(await Status(200));
+        await publish;
+
+        var appended = !update ? "" : switchback || refresh ? ",values[43.0],added3.0" : ",values[43],added3";
         requests.Should().Equal("old:", "fresh:values[42]", "old:values[42]" + appended);
         context.PendingCount.Should().Be(0);
 
         queue.Enqueue(44);
         context.Track("next", null!);
-        context.Publish();
+        await context.PublishAsync();
         requests.Should().HaveCount(4);
         requests.Last().Should().Be((switchback ? "next:values[42]" : "next:values[44]") + appended);
         context.PendingCount.Should().Be(0);
