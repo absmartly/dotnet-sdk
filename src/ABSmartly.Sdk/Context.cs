@@ -807,19 +807,24 @@ public class Context : IContextV2, IDisposable, IAsyncDisposable
             .Where(flush => flush > 0).Min();
         Exposure overdueExposure = null;
         GoalAchievement overdueGoal = null;
-        if (oldest < currentFlush - 1 &&
-            (exposures.Any(e => e.LastSizeRejectionFlush == 0) || goals.Any(g => g.LastSizeRejectionFlush == 0)))
+        if (oldest < currentFlush - 1)
         {
-            overdueExposure = exposures.FirstOrDefault(e => e.LastSizeRejectionFlush == oldest);
-            if (overdueExposure == null) overdueGoal = goals.First(g => g.LastSizeRejectionFlush == oldest);
+            var fresh = exposures.Any(e => e.LastSizeRejectionFlush == 0) || goals.Any(g => g.LastSizeRejectionFlush == 0);
+            var firstExposure = exposures.FirstOrDefault(e => e.LastSizeRejectionFlush == oldest);
+            if (firstExposure == null && (fresh || exposures.Length > 0))
+                overdueGoal = goals.First(g => g.LastSizeRejectionFlush == oldest);
+            else if (fresh || exposures.Any(e => HasLateLinkedUnit(e, units)))
+                overdueExposure = firstExposure;
         }
 
-        var byExposure = exposures.ToLookup(e => ReferenceEquals(e, overdueExposure) ? -1 : e.LastSizeRejectionFlush);
-        var byGoal = goals.ToLookup(g => ReferenceEquals(g, overdueGoal) ? -1 : g.LastSizeRejectionFlush);
-        var flushes = byExposure.Select(g => g.Key).Union(byGoal.Select(g => g.Key)).OrderBy(n => n);
-        return flushes.SelectMany(flush => SplitByServingUnits(
-            byExposure.Contains(flush) ? byExposure[flush].ToArray() : null,
-            byGoal.Contains(flush) ? byGoal[flush].ToArray() : null, units)).ToArray();
+        var byExposure = exposures.OrderBy(e => e.LastSizeRejectionFlush)
+            .ToLookup(e => ReferenceEquals(e, overdueExposure) ? -1 : Math.Sign(e.LastSizeRejectionFlush));
+        var byGoal = goals.OrderBy(g => g.LastSizeRejectionFlush)
+            .ToLookup(g => ReferenceEquals(g, overdueGoal) ? -1 : Math.Sign(g.LastSizeRejectionFlush));
+        var priorities = byExposure.Select(g => g.Key).Union(byGoal.Select(g => g.Key)).OrderBy(n => n);
+        return priorities.SelectMany(priority => SplitByServingUnits(
+            byExposure.Contains(priority) ? byExposure[priority].ToArray() : null,
+            byGoal.Contains(priority) ? byGoal[priority].ToArray() : null, units)).ToArray();
     }
 
     // The Collector replays a switchback exposure's cluster from the request's units. A switchback

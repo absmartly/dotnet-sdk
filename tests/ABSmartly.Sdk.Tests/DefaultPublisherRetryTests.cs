@@ -281,6 +281,38 @@ public class DefaultPublisherRetryTests
     }
 
     [Test]
+    public void RecoveredGoalsFromManyRejectionRoundsShareOneRequest()
+    {
+        const int count = 24;
+        var rejected = new HashSet<string>();
+        var accepted = new List<string[]>();
+        var recover = false;
+        var context = WithCollector(body =>
+        {
+            var names = Names(body);
+            if (!recover)
+            {
+                if (names.Length == 1) rejected.Add(names[0]);
+                return Status(413);
+            }
+            accepted.Add(names);
+            return Status(200);
+        });
+        var goals = Enumerable.Range(0, count).Select(i => $"goal{i}").ToArray();
+        foreach (var goal in goals) context.Track(goal, null!);
+        for (var i = 0; i < count && rejected.Count < count; i++)
+            FluentActions.Invoking(context.Publish).Should().Throw<InvalidOperationException>();
+        rejected.Should().HaveCount(count);
+        context.PendingCount.Should().Be(count);
+
+        recover = true;
+        context.Close();
+        accepted.Should().ContainSingle();
+        accepted.Single().Should().BeEquivalentTo(goals);
+        context.PendingCount.Should().Be(0);
+    }
+
+    [Test]
     public void AlternatingRejectionsHaveOneRetryBudgetAndKeepAllUnconfirmedGoals()
     {
         var attempts = 0;
